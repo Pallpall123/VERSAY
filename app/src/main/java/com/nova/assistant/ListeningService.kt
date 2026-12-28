@@ -22,6 +22,9 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.widget.Toast
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /** وسيلة بسيطة لإرسال الحالة من الخدمات للشاشة. */
 object NovaBus {
@@ -34,10 +37,44 @@ object NovaBus {
     }
 }
 
+/** سجل بآخر الحاجات اللي نوفا سمعتها والأخطاء، عشان نعرف ليه مش بتستجيب. */
+object HeardLog {
+    private const val PREFS = "nova_heard"
+    private const val KEY = "lines"
+    private const val MAX = 40
+
+    fun all(context: Context): List<String> {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY, "") ?: ""
+        return if (raw.isEmpty()) emptyList() else raw.split("\n")
+    }
+
+    fun add(context: Context, line: String) {
+        val clean = line.replace("\n", " ").trim()
+        if (clean.isEmpty()) return
+        val items = all(context).toMutableList()
+        if (items.isNotEmpty() && items[0].substringAfter("  ") == clean) return
+        val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        items.add(0, "$time  $clean")
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY, items.take(MAX).joinToString("\n"))
+            .apply()
+    }
+
+    fun clear(context: Context) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY)
+            .apply()
+    }
+}
+
 /**
  * استماع مستمر في الخلفية (Foreground Service).
  * كلمة النداء: "سامعني" (أو "يا نوفا"). بعدها الأمر، أو الأمر لوحده خلال 10 ثواني بعد النداء.
  * وكل أمر بيتنفذ بيجدد المهلة، فتقدر تقول أكتر من أمر ورا بعض.
+ * لو في ميديا شغالة (فيديو أو أغنية) لازم تقول كلمة النداء مع كل أمر، عشان صوت الفيديو ما ينفذش أوامر لوحده.
  */
 class ListeningService : Service() {
 
@@ -50,26 +87,39 @@ class ListeningService : Service() {
         private const val CHANNEL_ID = "nova_listening"
         private const val NOTIFICATION_ID = 1
         private const val AWAKE_MS = 10000L
+        private const val WATCHDOG_MS = 6000L
+        private const val HANG_MS = 12000L
+
+        // كلمة النداء بأشكال قريبة: سامعني، سامعك، سمعني، ساميع... ويا نوفا
         private val WAKE = Regex(
-            "(?:^|\\s)(?:يا\\s+)?(?:سامع[يا]?ني|سمعني|نوف[اه]{1,2}|nova)(?=\\s|$)"
+            "(?:^|\\s)(?:يا\\s+)?(?:سامع\\S*|سمع\\S*|ساميع\\S*|سماع\\S*|نوف[اه]{1,2}|nova)(?=\\s|$)"
         )
     }
 
     private val audio by lazy { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
-    private val beepStreams = intArrayOf(
-        AudioManager.STREAM_MUSIC,
-        AudioManager.STREAM_NOTIFICATION,
-        AudioManager.STREAM_SYSTEM
-    )
     private var wakeLock: PowerManager.WakeLock? = null
-    private val mutedStreams = mutableSetOf<Int>()
-    private val unmuteRunnable = Runnable { unmuteBeep() }
 
     private val handler = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
     private var active = false
     private var awakeUntil = 0L
+    private var lastEvent = 0L
+
     private val restart = Runnable { startListening() }
+
+    /** لو الاستماع وقف من غير أي رد (بيحصل أحيانًا)، بنشغّله من الأول. */
+    private val watchdog = object : Runnable {
+        override fun run() {
+            if (!active) return
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastEvent > HANG_MS) {
+                logHeard("⚠ الاستماع وقف، بيتشغّل من الأول")
+                resetRecognizer()
+                startListening()
+            }
+            handler.postDelayed(this, WATCHDOG_MS)
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -94,6 +144,9 @@ class ListeningService : Service() {
                 acquire()
             }
             NovaBus.post("نوفا بيسمعك", "قول: سامعني ثم الأمر")
+            logHeard("▶ بدأ الاستماع")
+            lastEvent = SystemClock.elapsedRealtime()
+            handler.postDelayed(watchdog, WATCHDOG_MS)
             startListening()
         }
         return START_NOT_STICKY
@@ -103,13 +156,17 @@ class ListeningService : Service() {
         active = false
         isRunning = false
         handler.removeCallbacks(restart)
-        unmuteBeep()
+        handler.removeCallbacks(watchdog)
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
-        recognizer?.destroy()
-        recognizer = null
+        resetRecognizer()
+        logHeard("■ توقف الاستماع")
         NovaBus.post("نوفا واقف", "اضغط تشغيل نوفا")
         super.onDestroy()
+    }
+
+    private fun logHeard(line: String) {
+        HeardLog.add(this, line)
     }
 
     private fun startInForeground() {
@@ -144,52 +201,48 @@ class ListeningService : Service() {
         }
     }
 
+    private fun ensureRecognizer(): SpeechRecognizer {
+        val existing = recognizer
+        if (existing != null) return existing
+        val r = SpeechRecognizer.createSpeechRecognizer(this)
+        r.setRecognitionListener(listener)
+        recognizer = r
+        return r
+    }
+
+    private fun resetRecognizer() {
+        try {
+            recognizer?.destroy()
+        } catch (e: Exception) {
+            // نكمل عادي
+        }
+        recognizer = null
+    }
+
     private fun startListening() {
         if (!active) return
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             NovaBus.post("خدمة التعرف على الكلام مش متاحة", "")
+            logHeard("✖ خدمة التعرف على الكلام مش متاحة")
             stopSelf()
             return
         }
-        recognizer?.destroy()
-        val r = SpeechRecognizer.createSpeechRecognizer(this)
-        r.setRecognitionListener(listener)
-        recognizer = r
-
+        lastEvent = SystemClock.elapsedRealtime()
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-EG")
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
         }
-        muteBeep()
-        r.startListening(intent)
-    }
-
-    /** بيكتم صوت البيب بتاع التعرف على الكلام (بس لو مفيش ميديا شغالة). */
-    private fun muteBeep() {
-        if (audio.isMusicActive) return
-        for (s in beepStreams) {
-            try {
-                if (!audio.isStreamMute(s)) {
-                    audio.adjustStreamVolume(s, AudioManager.ADJUST_MUTE, 0)
-                    mutedStreams.add(s)
-                }
-            } catch (e: SecurityException) {
-                // بعض الأجهزة بتمنع كتم قنوات معينة
-            }
+        try {
+            ensureRecognizer().startListening(intent)
+        } catch (e: Exception) {
+            logHeard("✖ فشل بدء الاستماع")
+            resetRecognizer()
+            scheduleRestart(1500)
         }
-    }
-
-    private fun unmuteBeep() {
-        handler.removeCallbacks(unmuteRunnable)
-        for (s in mutedStreams) {
-            try {
-                audio.adjustStreamVolume(s, AudioManager.ADJUST_UNMUTE, 0)
-            } catch (e: SecurityException) {
-            }
-        }
-        mutedStreams.clear()
     }
 
     private fun scheduleRestart(delayMs: Long) {
@@ -200,6 +253,7 @@ class ListeningService : Service() {
 
     private fun onTexts(list: List<String>) {
         val now = SystemClock.elapsedRealtime()
+        val joined = list.joinToString(" | ")
 
         // 1) دوّر على كلمة النداء في أي من البدائل
         for (heard in list) {
@@ -208,6 +262,7 @@ class ListeningService : Service() {
             val before = n.substring(0, m.range.first).trim().removeSuffix("يا").trim()
             val after = n.substring(m.range.last + 1).trim()
             val cmd = "$before $after".trim()
+            logHeard("✅ $joined")
             awakeUntil = now + AWAKE_MS
             beepIfScreenOff()
             if (cmd.isEmpty()) {
@@ -219,10 +274,13 @@ class ListeningService : Service() {
             return
         }
 
-        // 2) لو لسه في نافذة الانتباه بعد النداء، نفّذ من غير كلمة النداء
-        if (now < awakeUntil && list.isNotEmpty()) {
+        // 2) لو لسه في نافذة الانتباه بعد النداء ومفيش ميديا شغالة، نفّذ من غير كلمة النداء
+        if (now < awakeUntil && list.isNotEmpty() && !audio.isMusicActive) {
+            logHeard("↪ $joined")
             beepIfScreenOff()
             execute(list[0], list[0])
+        } else {
+            logHeard("• $joined")
         }
     }
 
@@ -248,42 +306,54 @@ class ListeningService : Service() {
 
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
-            // بيب البداية خلص، رجّع الصوت بعد لحظة
-            handler.postDelayed(unmuteRunnable, 250)
+            lastEvent = SystemClock.elapsedRealtime()
         }
 
         override fun onBeginningOfSpeech() {
-            // اكتم تاني عشان بيب النهاية
-            handler.removeCallbacks(unmuteRunnable)
-            muteBeep()
+            lastEvent = SystemClock.elapsedRealtime()
         }
 
-        override fun onRmsChanged(rmsdB: Float) {}
+        override fun onRmsChanged(rmsdB: Float) {
+            lastEvent = SystemClock.elapsedRealtime()
+        }
+
         override fun onBufferReceived(buffer: ByteArray?) {}
-        override fun onEndOfSpeech() {}
+
+        override fun onEndOfSpeech() {
+            lastEvent = SystemClock.elapsedRealtime()
+        }
+
         override fun onPartialResults(partialResults: Bundle?) {}
         override fun onEvent(eventType: Int, params: Bundle?) {}
 
         override fun onResults(results: Bundle?) {
-            unmuteBeep()
+            lastEvent = SystemClock.elapsedRealtime()
             val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             if (!list.isNullOrEmpty()) onTexts(list)
-            scheduleRestart(300)
+            scheduleRestart(100)
         }
 
         override fun onError(error: Int) {
-            unmuteBeep()
+            lastEvent = SystemClock.elapsedRealtime()
             when (error) {
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                    logHeard("✖ إذن الميكروفون ناقص")
                     NovaBus.post("إذن الميكروفون ناقص", "اسمح لنوفا باستخدام الميكروفون")
                     stopSelf()
                 }
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
-                SpeechRecognizer.ERROR_CLIENT -> scheduleRestart(1500)
+                SpeechRecognizer.ERROR_NO_MATCH,
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> scheduleRestart(50)
                 SpeechRecognizer.ERROR_NETWORK,
                 SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
-                SpeechRecognizer.ERROR_SERVER -> scheduleRestart(3000)
-                else -> scheduleRestart(300)
+                SpeechRecognizer.ERROR_SERVER -> {
+                    logHeard("✖ مشكلة نت أو سيرفر (خطأ $error)")
+                    scheduleRestart(3000)
+                }
+                else -> {
+                    logHeard("✖ خطأ في الاستماع رقم $error")
+                    resetRecognizer()
+                    scheduleRestart(1000)
+                }
             }
         }
     }
