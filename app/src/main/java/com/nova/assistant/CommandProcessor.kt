@@ -9,6 +9,7 @@ import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 
 /**
  * بيفهم الأمر المكتوب (الناتج من التعرف على الكلام) وينفذه.
@@ -96,6 +97,14 @@ object CommandProcessor {
         if (q.isEmpty()) return "ما سمعتش حاجة"
 
         val a11y = NovaAccessibilityService.instance
+
+        // تنوير الشاشة (مش فك القفل: ده لازم بصمتك أو الرقم السري)
+        if (q.contains("الشاشه") &&
+            listOf("افتح", "شغل", "نور", "صحي").any { q.contains(it) } &&
+            !q.contains("قفل") && !q.contains("طفي")
+        ) {
+            return wakeScreen(context)
+        }
 
         // قفل الشاشة
         if (lockVerbs.any { q.contains(it) } && deviceWords.any { q.contains(it) }) {
@@ -228,6 +237,21 @@ object CommandProcessor {
             okMessage
         } catch (e: Exception) {
             "معرفتش أنفذ الأمر"
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun wakeScreen(context: Context): String {
+        return try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+            val wl = pm.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "nova:wakescreen"
+            )
+            wl.acquire(5000)
+            "نورت الشاشة"
+        } catch (e: Exception) {
+            "معرفتش أنوّر الشاشة"
         }
     }
 
