@@ -89,7 +89,7 @@ class MainActivity : Activity() {
         root.addView(state, matchWrap().apply { topMargin = dp(16) })
 
         hint = TextView(this).apply {
-            text = "اضغط تشغيل نوفا وقول: يا نوفا، افتح واتساب"
+            text = "اضغط تشغيل نوفا وقول: سامعني، ثم الأمر"
             textSize = 14f
             setTextColor(Color.LTGRAY)
             gravity = Gravity.CENTER
@@ -219,7 +219,7 @@ class MainActivity : Activity() {
     private fun launchService() {
         startForegroundService(Intent(this, ListeningService::class.java))
         state.text = "نوفا بيبدأ..."
-        hint.text = "قول: يا نوفا ثم الأمر"
+        hint.text = "قول: سامعني ثم الأمر"
     }
 
     override fun onRequestPermissionsResult(
