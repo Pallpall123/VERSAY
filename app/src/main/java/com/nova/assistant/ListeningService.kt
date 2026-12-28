@@ -1,1 +1,211 @@
+package com.nova.assistant
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.widget.Toast
+
+/** وسيلة بسيطة لإرسال الحالة من الخدمات للشاشة. */
+object NovaBus {
+    @Volatile
+    var listener: ((String, String) -> Unit)? = null
+    private val main = Handler(Looper.getMainLooper())
+
+    fun post(state: String, detail: String = "") {
+        main.post { listener?.invoke(state, detail) }
+    }
+}
+
+/**
+ * استماع مستمر في الخلفية (Foreground Service).
+ * بينفذ الأمر لما يسمع "يا نوفا" + الأمر، أو الأمر لوحده خلال 8 ثواني بعد النداء.
+ */
+class ListeningService : Service() {
+
+    companion object {
+        const val ACTION_STOP = "com.nova.assistant.STOP"
+
+        @Volatile
+        var isRunning = false
+
+        private const val CHANNEL_ID = "nova_listening"
+        private const val NOTIFICATION_ID = 1
+        private const val AWAKE_MS = 8000L
+        private val WAKE = Regex("(?:^|\\s)(?:يا\\s+)?(?:نوف[اه]{1,2}|nova)(?=\\s|$)")
+    }
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var recognizer: SpeechRecognizer? = null
+    private var active = false
+    private var awakeUntil = 0L
+    private val restart = Runnable { startListening() }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        val channel = NotificationChannel(CHANNEL_ID, "نوفا", NotificationManager.IMPORTANCE_LOW)
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        startInForeground()
+        if (!active) {
+            active = true
+            isRunning = true
+            NovaBus.post("نوفا بيسمعك", "قول: يا نوفا ثم الأمر")
+            startListening()
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        active = false
+        isRunning = false
+        handler.removeCallbacks(restart)
+        recognizer?.destroy()
+        recognizer = null
+        NovaBus.post("نوفا واقف", "اضغط تشغيل نوفا")
+        super.onDestroy()
+    }
+
+    private fun startInForeground() {
+        val stopIntent = Intent(this, ListeningService::class.java).setAction(ACTION_STOP)
+        val stopPi = PendingIntent.getService(
+            this, 0, stopIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val openPi = PendingIntent.getActivity(
+            this, 1, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopAction = Notification.Action.Builder(
+            Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+            "إيقاف",
+            stopPi
+        ).build()
+
+        val notification = Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle("نوفا شغال")
+            .setContentText("قول: يا نوفا ثم الأمر")
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentIntent(openPi)
+            .addAction(stopAction)
+            .setOngoing(true)
+            .build()
+
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun startListening() {
+        if (!active) return
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            NovaBus.post("خدمة التعرف على الكلام مش متاحة", "")
+            stopSelf()
+            return
+        }
+        recognizer?.destroy()
+        val r = SpeechRecognizer.createSpeechRecognizer(this)
+        r.setRecognitionListener(listener)
+        recognizer = r
+
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-EG")
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+        }
+        r.startListening(intent)
+    }
+
+    private fun scheduleRestart(delayMs: Long) {
+        if (!active) return
+        handler.removeCallbacks(restart)
+        handler.postDelayed(restart, delayMs)
+    }
+
+    private fun onTexts(list: List<String>) {
+        val now = SystemClock.elapsedRealtime()
+
+        // 1) دوّر على كلمة النداء في أي من البدائل
+        for (heard in list) {
+            val n = CommandProcessor.normalize(heard)
+            val m = WAKE.find(n) ?: continue
+            val before = n.substring(0, m.range.first).trim().removeSuffix("يا").trim()
+            val after = n.substring(m.range.last + 1).trim()
+            val cmd = "$before $after".trim()
+            awakeUntil = now + AWAKE_MS
+            if (cmd.isEmpty()) {
+                NovaBus.post("اتفضل، سامعك", heard)
+                Toast.makeText(this, "اتفضل، سامعك", Toast.LENGTH_SHORT).show()
+            } else {
+                execute(cmd, heard)
+            }
+            return
+        }
+
+        // 2) لو لسه في نافذة الانتباه بعد النداء، نفّذ من غير كلمة النداء
+        if (now < awakeUntil && list.isNotEmpty()) {
+            execute(list[0], list[0])
+        }
+    }
+
+    private fun execute(cmd: String, heard: String) {
+        val reply = CommandProcessor.handle(this, cmd)
+        NovaBus.post(reply, heard)
+        Toast.makeText(this, reply, Toast.LENGTH_SHORT).show()
+    }
+
+    private val listener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {}
+        override fun onBeginningOfSpeech() {}
+        override fun onRmsChanged(rmsdB: Float) {}
+        override fun onBufferReceived(buffer: ByteArray?) {}
+        override fun onEndOfSpeech() {}
+        override fun onPartialResults(partialResults: Bundle?) {}
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+
+        override fun onResults(results: Bundle?) {
+            val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            if (!list.isNullOrEmpty()) onTexts(list)
+            scheduleRestart(300)
+        }
+
+        override fun onError(error: Int) {
+            when (error) {
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                    NovaBus.post("إذن الميكروفون ناقص", "اسمح لنوفا باستخدام الميكروفون")
+                    stopSelf()
+                }
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+                SpeechRecognizer.ERROR_CLIENT -> scheduleRestart(1500)
+                SpeechRecognizer.ERROR_NETWORK,
+                SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                SpeechRecognizer.ERROR_SERVER -> scheduleRestart(3000)
+                else -> scheduleRestart(300)
+            }
+        }
+    }
+}
