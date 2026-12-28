@@ -4,7 +4,10 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 
 /**
@@ -78,11 +81,17 @@ object CommandProcessor {
             "\\s+(?:تطبيق |برنامج )?(.+)$"
     )
 
+    private val clickRegex = Regex("^(?:اضغط|دوس|اختار)(?: علي)?\\s+(.+)$")
+    private val searchRegex = Regex("^(?:دور علي|ابحث عن|ابحث|بحث عن)\\s+(.+)$")
+    private val youtubeSuffix = Regex("\\s+(?:في|علي)\\s+يوتيوب$")
+    private val typeWord = Regex("[اأإ]كتب")
+
     private val lockVerbs = listOf("قفل", "طفي")
     private val deviceWords =
         listOf("الشاشه", "الموبايل", "الموبيل", "الهاتف", "التليفون", "الجهاز", "الفون")
 
-    fun handle(context: Context, raw: String): String {
+    /** raw = الأمر، original = الجملة الأصلية زي ما اتسمعت (بتتستخدم في الكتابة عشان الحروف تفضل سليمة). */
+    fun handle(context: Context, raw: String, original: String = raw): String {
         val q = normalize(raw)
         if (q.isEmpty()) return "ما سمعتش حاجة"
 
@@ -138,10 +147,65 @@ object CommandProcessor {
             }
         }
 
+        // قائمة الأوامر
+        if (q.contains("الاوامر")) {
+            return "افتح تطبيق، ارجع، الرئيسية، اقفل الشاشة، الإشعارات، اضغط على كذا، " +
+                "انزل، اطلع، اكتب كذا، دور على كذا، شغل الفلاش، ارفع الصوت"
+        }
+
+        // الفلاش
+        if (q.contains("الفلاش") || q.contains("الكشاف") || q.contains("الليت")) {
+            val off = q.contains("طفي") || q.contains("قفل")
+            return torch(context, !off)
+        }
+
+        // اضغط على ...
+        val click = clickRegex.find(q)
+        if (click != null) {
+            if (a11y == null) return NEED_A11Y
+            val what = click.groupValues[1]
+            return if (a11y.clickByText(what)) "ضغطت على $what" else "ملقيتش «$what» على الشاشة"
+        }
+
+        // سكرول
+        if (q == "انزل" || q == "انزل تحت" || q == "تحت") {
+            if (a11y == null) return NEED_A11Y
+            return if (a11y.scroll(true)) "نزلت" else "مفيش حاجة تتسكرول"
+        }
+        if (q == "اطلع" || q == "اطلع فوق" || q == "فوق") {
+            if (a11y == null) return NEED_A11Y
+            return if (a11y.scroll(false)) "طلعت" else "مفيش حاجة تتسكرول"
+        }
+
+        // كتابة في الخانة المفتوحة
+        if (q.startsWith("اكتب ")) {
+            if (a11y == null) return NEED_A11Y
+            val tw = typeWord.find(original) ?: return "اكتب إيه؟"
+            val text = original.substring(tw.range.last + 1).trim()
+            if (text.isEmpty()) return "اكتب إيه؟"
+            return if (a11y.typeText(text)) "كتبت" else "مفيش خانة كتابة مفتوحة"
+        }
+
+        // بحث
+        val search = searchRegex.find(q)
+        if (search != null) {
+            var query = search.groupValues[1]
+            val yt = youtubeSuffix.containsMatchIn(query)
+            if (yt) query = query.replace(youtubeSuffix, "")
+            val url = if (yt) {
+                "https://www.youtube.com/results?search_query=" + Uri.encode(query)
+            } else {
+                "https://www.google.com/search?q=" + Uri.encode(query)
+            }
+            val msg = if (yt) "بدور في يوتيوب على $query" else "بدور على $query"
+            return launch(context, Intent(Intent.ACTION_VIEW, Uri.parse(url)), msg)
+        }
+
         // فتح تطبيق
         val m = openRegex.find(q)
         if (m != null) return openApp(context, m.groupValues[1])
 
+        UnknownLog.add(context, original)
         return "مفهمتش الأمر: $raw"
     }
 
@@ -154,6 +218,30 @@ object CommandProcessor {
         if (service == null) return NEED_A11Y
         if (Build.VERSION.SDK_INT < minSdk) return "الأمر ده مش مدعوم على نسخة أندرويد بتاعتك"
         return if (service.performGlobalAction(action)) okMessage else "معرفتش أنفذ الأمر"
+    }
+
+    private fun launch(context: Context, intent: Intent, okMessage: String): String {
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val ctx: Context = NovaAccessibilityService.instance ?: context
+        return try {
+            ctx.startActivity(intent)
+            okMessage
+        } catch (e: Exception) {
+            "معرفتش أنفذ الأمر"
+        }
+    }
+
+    private fun torch(context: Context, on: Boolean): String {
+        return try {
+            val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val id = cm.cameraIdList.firstOrNull {
+                cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            } ?: return "مفيش فلاش في الجهاز"
+            cm.setTorchMode(id, on)
+            if (on) "شغلت الفلاش" else "طفيت الفلاش"
+        } catch (e: Exception) {
+            "معرفتش أشغّل الفلاش"
+        }
     }
 
     private fun openApp(context: Context, name: String): String {
@@ -210,5 +298,37 @@ object CommandProcessor {
             }
         }
         return best
+    }
+}
+
+/** بيحفظ الأوامر اللي نوفا مفهمتهاش عشان تتضاف بعدين. */
+object UnknownLog {
+    private const val PREFS = "nova_unknown"
+    private const val KEY = "items"
+    private const val MAX = 100
+
+    fun all(context: Context): List<String> {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY, "") ?: ""
+        return if (raw.isEmpty()) emptyList() else raw.split("\n")
+    }
+
+    fun add(context: Context, text: String) {
+        val clean = text.trim().replace("\n", " ")
+        if (clean.isEmpty()) return
+        val items = all(context).toMutableList()
+        items.remove(clean)
+        items.add(0, clean)
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY, items.take(MAX).joinToString("\n"))
+            .apply()
+    }
+
+    fun clear(context: Context) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY)
+            .apply()
     }
 }

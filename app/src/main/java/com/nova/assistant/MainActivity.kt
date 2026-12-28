@@ -2,6 +2,10 @@ package com.nova.assistant
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -17,6 +21,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 
 class MainActivity : Activity() {
 
@@ -147,6 +152,11 @@ class MainActivity : Activity() {
             matchWrap().apply { topMargin = dp(8) }
         )
 
+        root.addView(
+            makeButton("الأوامر اللي نوفا مفهمتهاش", card) { showUnknown() },
+            matchWrap().apply { topMargin = dp(8) }
+        )
+
         setContentView(ScrollView(this).apply {
             setBackgroundColor(backgroundColor)
             isFillViewport = true
@@ -236,6 +246,26 @@ class MainActivity : Activity() {
                 hint.text = "اسمح لنوفا باستخدام الميكروفون"
             }
         }
+    }
+
+    private fun showUnknown() {
+        val items = UnknownLog.all(this)
+        val message = if (items.isEmpty()) {
+            "لسه مفيش أوامر نوفا مفهمتهاش"
+        } else {
+            items.joinToString("\n") { "• $it" }
+        }
+        AlertDialog.Builder(this)
+            .setTitle("أوامر مفهمتهاش")
+            .setMessage(message)
+            .setPositiveButton("نسخ") { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("nova", items.joinToString("\n")))
+                Toast.makeText(this, "اتنسخت", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("مسح") { _, _ -> UnknownLog.clear(this) }
+            .setNeutralButton("إغلاق", null)
+            .show()
     }
 
     private fun statusText() = TextView(this).apply {

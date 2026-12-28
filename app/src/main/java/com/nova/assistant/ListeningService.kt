@@ -215,7 +215,7 @@ class ListeningService : Service() {
     }
 
     private fun execute(cmd: String, heard: String) {
-        val reply = CommandProcessor.handle(this, cmd)
+        val reply = CommandProcessor.handle(this, cmd, heard)
         awakeUntil = SystemClock.elapsedRealtime() + AWAKE_MS
         NovaBus.post(reply, heard)
         Toast.makeText(this, reply, Toast.LENGTH_SHORT).show()
