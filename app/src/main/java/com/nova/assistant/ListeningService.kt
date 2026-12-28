@@ -10,11 +10,13 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
 import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -59,6 +61,7 @@ class ListeningService : Service() {
         AudioManager.STREAM_NOTIFICATION,
         AudioManager.STREAM_SYSTEM
     )
+    private var wakeLock: PowerManager.WakeLock? = null
     private val mutedStreams = mutableSetOf<Int>()
     private val unmuteRunnable = Runnable { unmuteBeep() }
 
@@ -85,6 +88,11 @@ class ListeningService : Service() {
         if (!active) {
             active = true
             isRunning = true
+            // بيمنع المعالج ينام والشاشة مقفولة، عشان نوفا تفضل تسمعك
+            val pm = getSystemService(PowerManager::class.java)
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "nova:listening").apply {
+                acquire()
+            }
             NovaBus.post("نوفا بيسمعك", "قول: سامعني ثم الأمر")
             startListening()
         }
@@ -96,6 +104,8 @@ class ListeningService : Service() {
         isRunning = false
         handler.removeCallbacks(restart)
         unmuteBeep()
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
         recognizer?.destroy()
         recognizer = null
         NovaBus.post("نوفا واقف", "اضغط تشغيل نوفا")
@@ -199,6 +209,7 @@ class ListeningService : Service() {
             val after = n.substring(m.range.last + 1).trim()
             val cmd = "$before $after".trim()
             awakeUntil = now + AWAKE_MS
+            beepIfScreenOff()
             if (cmd.isEmpty()) {
                 NovaBus.post("اتفضل، سامعك", heard)
                 Toast.makeText(this, "اتفضل، سامعك", Toast.LENGTH_SHORT).show()
@@ -210,7 +221,21 @@ class ListeningService : Service() {
 
         // 2) لو لسه في نافذة الانتباه بعد النداء، نفّذ من غير كلمة النداء
         if (now < awakeUntil && list.isNotEmpty()) {
+            beepIfScreenOff()
             execute(list[0], list[0])
+        }
+    }
+
+    /** بيب قصير يأكدلك إن نوفا سمعتك، وبيطلع بس لما الشاشة مقفولة. */
+    private fun beepIfScreenOff() {
+        val pm = getSystemService(PowerManager::class.java)
+        if (pm.isInteractive) return
+        try {
+            val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 100)
+            tone.startTone(ToneGenerator.TONE_PROP_ACK, 200)
+            handler.postDelayed({ tone.release() }, 600)
+        } catch (e: Exception) {
+            // لو الجهاز منع الصوت، نكمل عادي
         }
     }
 
