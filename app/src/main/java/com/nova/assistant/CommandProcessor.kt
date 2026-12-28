@@ -10,6 +10,7 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.view.KeyEvent
 
 /**
  * بيفهم الأمر المكتوب (الناتج من التعرف على الكلام) وينفذه.
@@ -142,7 +143,7 @@ object CommandProcessor {
         }
 
         // الصوت
-        if (q.contains("الصوت")) {
+        if (q.contains("الصوت") && q.split(" ").size <= 4) {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             val up = listOf("ارفع", "علي", "زود", "عالي").any { q.contains(it) }
             val down = listOf("وطي", "اخفض", "قلل", "نزل").any { q.contains(it) }
@@ -159,7 +160,8 @@ object CommandProcessor {
         // قائمة الأوامر
         if (q.contains("الاوامر")) {
             return "افتح تطبيق، ارجع، الرئيسية، اقفل الشاشة، الإشعارات، اضغط على كذا، " +
-                "انزل، اطلع، اكتب كذا، دور على كذا، شغل الفلاش، ارفع الصوت"
+                "انزل، اطلع، فوق خالص، تحت خالص، اسحب لفوق، التالي، السابق، وقف، كمل، " +
+                "اكتب كذا، دور على كذا، شغل الفلاش، ارفع الصوت"
         }
 
         // الفلاش
@@ -176,14 +178,11 @@ object CommandProcessor {
             return if (a11y.clickByText(what)) "ضغطت على $what" else "ملقيتش «$what» على الشاشة"
         }
 
-        // سكرول
-        if (q == "انزل" || q == "انزل تحت" || q == "تحت") {
-            if (a11y == null) return NEED_A11Y
-            return if (a11y.scroll(true)) "نزلت" else "مفيش حاجة تتسكرول"
-        }
-        if (q == "اطلع" || q == "اطلع فوق" || q == "فوق") {
-            if (a11y == null) return NEED_A11Y
-            return if (a11y.scroll(false)) "طلعت" else "مفيش حاجة تتسكرول"
+        // التنقل جوه التطبيقات: سكرول، سحب، التالي والسابق، تشغيل وإيقاف
+        val words = q.split(" ")
+        if (words.size <= 5) {
+            val nav = navigation(context, q, words, a11y)
+            if (nav != null) return nav
         }
 
         // كتابة في الخانة المفتوحة
@@ -227,6 +226,87 @@ object CommandProcessor {
         if (service == null) return NEED_A11Y
         if (Build.VERSION.SDK_INT < minSdk) return "الأمر ده مش مدعوم على نسخة أندرويد بتاعتك"
         return if (service.performGlobalAction(action)) okMessage else "معرفتش أنفذ الأمر"
+    }
+
+    private fun mediaKey(context: Context, keyCode: Int) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+    }
+
+    /** أوامر التنقل. بترجّع null لو الجملة مش أمر تنقل. */
+    private fun navigation(
+        context: Context,
+        q: String,
+        words: List<String>,
+        a11y: NovaAccessibilityService?
+    ): String? {
+        fun has(vararg keys: String): Boolean = keys.any { k -> words.any { it.startsWith(k) } }
+
+        // الجمل اللي بتبدأ بفعل من الأوامر التانية (كتابة، بحث، فتح تطبيق) مش تنقل
+        val otherVerbs = setOf(
+            "اكتب", "دور", "ابحث", "بحث", "افتح", "افتحلي", "شغل", "شغلي",
+            "روح", "ودني", "اضغط", "دوس", "اختار"
+        )
+        if (words.isNotEmpty() && words[0] in otherVerbs) return null
+
+        // أول الصفحة / آخر الصفحة
+        val toTop = q.contains("فوق خالص") || q.contains("اول الصفحه") || q.contains("اعلي الصفحه")
+        val toBottom = q.contains("تحت خالص") || q.contains("اخر الصفحه") || q.contains("اسفل الصفحه")
+        if (toTop || toBottom) {
+            if (a11y == null) return NEED_A11Y
+            a11y.scrollMany(!toTop, 8)
+            return if (toTop) "طالع لأول الصفحة" else "نازل لآخر الصفحة"
+        }
+
+        // سحب بالإصبع
+        if (has("اسحب")) {
+            if (a11y == null) return NEED_A11Y
+            val dir = when {
+                q.contains("فوق") -> "up"
+                q.contains("تحت") -> "down"
+                q.contains("يمين") -> "right"
+                q.contains("شمال") || q.contains("يسار") -> "left"
+                else -> null
+            } ?: return "اسحب لأنهي اتجاه؟"
+            return if (a11y.swipe(dir)) "سحبت" else "معرفتش أسحب"
+        }
+
+        // التالي والسابق (فيديو التالي في شورتس وريلز، أو أغنية)
+        val next = has("التالي", "بعده", "الجاي")
+        val prev = has("السابق", "قبله")
+        if (next || prev) {
+            if (q.contains("اغنيه") || q.contains("المقطع الصوتي")) {
+                mediaKey(
+                    context,
+                    if (next) KeyEvent.KEYCODE_MEDIA_NEXT else KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                )
+                return if (next) "الأغنية اللي بعدها" else "الأغنية اللي قبلها"
+            }
+            if (a11y == null) return NEED_A11Y
+            val ok = a11y.swipe(if (next) "up" else "down")
+            return if (ok) (if (next) "التالي" else "السابق") else "معرفتش أنفذ الأمر"
+        }
+
+        // تشغيل / إيقاف الفيديو أو الأغنية
+        if (has("وقف", "استني", "بوز", "كمل", "استانف")) {
+            mediaKey(context, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+            return "تمام"
+        }
+
+        // سكرول
+        val down = has("انزل", "نزل", "تحت", "اسفل", "سكرول")
+        val up = has("اطلع", "طلع", "فوق", "اعلي")
+        if (down || up) {
+            if (a11y == null) return NEED_A11Y
+            val forward = down && !up
+            return if (a11y.scrollSmart(forward)) {
+                if (forward) "نزلت" else "طلعت"
+            } else {
+                "معرفتش أسكرول"
+            }
+        }
+        return null
     }
 
     private fun launch(context: Context, intent: Intent, okMessage: String): String {

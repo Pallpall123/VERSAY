@@ -157,6 +157,11 @@ class MainActivity : Activity() {
             matchWrap().apply { topMargin = dp(8) }
         )
 
+        root.addView(
+            makeButton("آخر ما سمعته نوفا", card) { showHeard() },
+            matchWrap().apply { topMargin = dp(8) }
+        )
+
         setContentView(ScrollView(this).apply {
             setBackgroundColor(backgroundColor)
             isFillViewport = true
@@ -264,6 +269,27 @@ class MainActivity : Activity() {
                 Toast.makeText(this, "اتنسخت", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("مسح") { _, _ -> UnknownLog.clear(this) }
+            .setNeutralButton("إغلاق", null)
+            .show()
+    }
+
+    private fun showHeard() {
+        val items = HeardLog.all(this)
+        val message = if (items.isEmpty()) {
+            "لسه مفيش حاجة اتسمعت. شغّل نوفا وجرّب."
+        } else {
+            "✅ نداء اتفهم    ↪ أمر من غير نداء    • كلام عادي    ✖ خطأ\n\n" +
+                items.joinToString("\n")
+        }
+        AlertDialog.Builder(this)
+            .setTitle("آخر ما سمعته نوفا")
+            .setMessage(message)
+            .setPositiveButton("نسخ") { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("nova", items.joinToString("\n")))
+                Toast.makeText(this, "اتنسخت", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("مسح") { _, _ -> HeardLog.clear(this) }
             .setNeutralButton("إغلاق", null)
             .show()
     }
