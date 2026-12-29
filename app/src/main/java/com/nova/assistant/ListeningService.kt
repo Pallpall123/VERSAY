@@ -170,6 +170,8 @@ class ListeningService : Service() {
     private val audio by lazy { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     private val overlay by lazy { StatusOverlay(this) }
     private var wakeLock: PowerManager.WakeLock? = null
+    private var beepMuted = false
+    private val unmuteRunnable = Runnable { unmuteBeep() }
 
     private val handler = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
@@ -244,6 +246,7 @@ class ListeningService : Service() {
         handler.removeCallbacks(watchdog)
         handler.removeCallbacks(endAwake)
         overlay.hide()
+        unmuteBeep()
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
         resetRecognizer()
@@ -254,6 +257,36 @@ class ListeningService : Service() {
 
     private fun logHeard(line: String) {
         HeardLog.add(this, line)
+    }
+
+    /**
+     * بيكتم صوت الميديا لحظة بيب بداية الاستماع بس (مش أي قناة تانية).
+     * بيتلغي لو فيه ميديا شغالة، أو لو الخيار اتقفل من التطبيق.
+     */
+    private fun muteBeep() {
+        if (beepMuted) return
+        val enabled = getSharedPreferences("nova_prefs", Context.MODE_PRIVATE)
+            .getBoolean("mute_beep", true)
+        if (!enabled || audio.isMusicActive) return
+        try {
+            if (!audio.isStreamMute(AudioManager.STREAM_MUSIC)) {
+                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
+                beepMuted = true
+            }
+        } catch (e: Exception) {
+            // لو الجهاز منع الكتم، نكمل عادي
+        }
+    }
+
+    private fun unmuteBeep() {
+        handler.removeCallbacks(unmuteRunnable)
+        if (!beepMuted) return
+        beepMuted = false
+        try {
+            audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+        } catch (e: Exception) {
+            // نكمل عادي
+        }
     }
 
     private fun startInForeground() {
@@ -346,8 +379,13 @@ class ListeningService : Service() {
             }
         }
         try {
+            muteBeep()
+            // أمان: الصوت يرجع حتى لو مجاش أي رد من المحرك
+            handler.removeCallbacks(unmuteRunnable)
+            handler.postDelayed(unmuteRunnable, 1200)
             ensureRecognizer().startListening(intent)
         } catch (e: Exception) {
+            unmuteBeep()
             logHeard("✖ فشل بدء الاستماع")
             resetRecognizer()
             scheduleRestart(1500)
@@ -453,10 +491,17 @@ class ListeningService : Service() {
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
             lastEvent = SystemClock.elapsedRealtime()
+            // بيب البداية خلص، رجّع الصوت بعد لحظة
+            handler.removeCallbacks(unmuteRunnable)
+            handler.postDelayed(unmuteRunnable, 300)
         }
 
         override fun onBeginningOfSpeech() {
             lastEvent = SystemClock.elapsedRealtime()
+            // اكتم تاني عشان بيب النهاية، ويرجع لما النتيجة توصل
+            handler.removeCallbacks(unmuteRunnable)
+            muteBeep()
+            handler.postDelayed(unmuteRunnable, 8000)
         }
 
         override fun onRmsChanged(rmsdB: Float) {
@@ -473,6 +518,7 @@ class ListeningService : Service() {
         override fun onEvent(eventType: Int, params: Bundle?) {}
 
         override fun onResults(results: Bundle?) {
+            unmuteBeep()
             lastEvent = SystemClock.elapsedRealtime()
             val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             if (!list.isNullOrEmpty()) onTexts(list)
@@ -480,6 +526,7 @@ class ListeningService : Service() {
         }
 
         override fun onError(error: Int) {
+            unmuteBeep()
             lastEvent = SystemClock.elapsedRealtime()
             when (error) {
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
