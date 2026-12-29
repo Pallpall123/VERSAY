@@ -8,6 +8,9 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
 import android.media.AudioManager
 import android.media.ToneGenerator
@@ -18,9 +21,15 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.view.Gravity
+import android.view.WindowManager
+import android.widget.TextView
 import android.widget.Toast
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -71,15 +80,74 @@ object HeardLog {
 }
 
 /**
+ * شارة صغيرة فوق كل التطبيقات بتوضحلك حالة نوفا:
+ * نقطة رمادية = شغالة وبتسمع كلمة النداء، شارة خضرا = جاهزة تسمع الأمر.
+ * محتاجة إذن "الظهور فوق التطبيقات". لو مش مسموح، مبتظهرش.
+ */
+class StatusOverlay(private val context: Context) {
+    private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private var view: TextView? = null
+
+    private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
+
+    fun show(text: String, color: Int) {
+        if (!Settings.canDrawOverlays(context)) return
+        try {
+            var v = view
+            if (v == null) {
+                val tv = TextView(context)
+                tv.setTextColor(Color.WHITE)
+                tv.textSize = 14f
+                tv.setPadding(dp(14), dp(4), dp(14), dp(4))
+                val lp = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT
+                )
+                lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                lp.y = dp(30)
+                wm.addView(tv, lp)
+                view = tv
+                v = tv
+            }
+            v.text = text
+            val bg = GradientDrawable()
+            bg.cornerRadius = dp(20).toFloat()
+            bg.setColor(color)
+            v.background = bg
+        } catch (e: Exception) {
+            // لو النظام رفض، نكمل من غير الشارة
+        }
+    }
+
+    fun hide() {
+        val v = view ?: return
+        try {
+            wm.removeView(v)
+        } catch (e: Exception) {
+            // ملهاش لازمة
+        }
+        view = null
+    }
+}
+
+/**
  * استماع مستمر في الخلفية (Foreground Service).
  * كلمة النداء: "سامعني" (أو "يا نوفا"). بعدها الأمر، أو الأمر لوحده خلال 10 ثواني بعد النداء.
  * وكل أمر بيتنفذ بيجدد المهلة، فتقدر تقول أكتر من أمر ورا بعض.
- * لو في ميديا شغالة (فيديو أو أغنية) لازم تقول كلمة النداء مع كل أمر، عشان صوت الفيديو ما ينفذش أوامر لوحده.
+ * لو في ميديا شغالة (فيديو أو أغنية) الأمر التالي بعد النداء بينفذ، لكن بعده لازم تنادي تاني،
+ * عشان صوت الفيديو ما ينفذش أوامر لوحده.
+ * وزرار "اسمعني" (في الإشعار أو في التطبيق) بيخلي نوفا تسمع الأمر فورًا من غير كلمة نداء.
  */
 class ListeningService : Service() {
 
     companion object {
         const val ACTION_STOP = "com.nova.assistant.STOP"
+        const val ACTION_LISTEN_NOW = "com.nova.assistant.LISTEN_NOW"
 
         @Volatile
         var isRunning = false
@@ -90,6 +158,9 @@ class ListeningService : Service() {
         private const val WATCHDOG_MS = 6000L
         private const val HANG_MS = 12000L
 
+        private val READY_COLOR = Color.rgb(34, 139, 74)
+        private val IDLE_COLOR = Color.argb(150, 90, 90, 90)
+
         // كلمة النداء بأشكال قريبة: سامعني، سامعك، سمعني، ساميع... ويا نوفا
         private val WAKE = Regex(
             "(?:^|\\s)(?:يا\\s+)?(?:سامع\\S*|سمع\\S*|ساميع\\S*|سماع\\S*|نوف[اه]{1,2}|nova)(?=\\s|$)"
@@ -97,6 +168,7 @@ class ListeningService : Service() {
     }
 
     private val audio by lazy { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    private val overlay by lazy { StatusOverlay(this) }
     private var wakeLock: PowerManager.WakeLock? = null
 
     private val handler = Handler(Looper.getMainLooper())
@@ -105,7 +177,15 @@ class ListeningService : Service() {
     private var awakeUntil = 0L
     private var lastEvent = 0L
 
+    /** true = نوفا مستنية الأمر بعد النداء، وبتتنفذ حتى لو في ميديا شغالة. */
+    private var expectCommand = false
+
     private val restart = Runnable { startListening() }
+
+    private val endAwake = Runnable {
+        expectCommand = false
+        overlay.show("●", IDLE_COLOR)
+    }
 
     /** لو الاستماع وقف من غير أي رد (بيحصل أحيانًا)، بنشغّله من الأول. */
     private val watchdog = object : Runnable {
@@ -134,6 +214,10 @@ class ListeningService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        if (intent?.action == ACTION_LISTEN_NOW) {
+            if (active) listenNow() else stopSelf()
+            return START_NOT_STICKY
+        }
         startInForeground()
         if (!active) {
             active = true
@@ -145,6 +229,7 @@ class ListeningService : Service() {
             }
             NovaBus.post("نوفا بيسمعك", "قول: سامعني ثم الأمر")
             logHeard("▶ بدأ الاستماع")
+            overlay.show("●", IDLE_COLOR)
             lastEvent = SystemClock.elapsedRealtime()
             handler.postDelayed(watchdog, WATCHDOG_MS)
             startListening()
@@ -157,6 +242,8 @@ class ListeningService : Service() {
         isRunning = false
         handler.removeCallbacks(restart)
         handler.removeCallbacks(watchdog)
+        handler.removeCallbacks(endAwake)
+        overlay.hide()
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
         resetRecognizer()
@@ -175,6 +262,11 @@ class ListeningService : Service() {
             this, 0, stopIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val listenIntent = Intent(this, ListeningService::class.java).setAction(ACTION_LISTEN_NOW)
+        val listenPi = PendingIntent.getService(
+            this, 2, listenIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
         val openPi = PendingIntent.getActivity(
             this, 1, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE
@@ -184,12 +276,18 @@ class ListeningService : Service() {
             "إيقاف",
             stopPi
         ).build()
+        val listenAction = Notification.Action.Builder(
+            Icon.createWithResource(this, android.R.drawable.ic_btn_speak_now),
+            "اسمعني",
+            listenPi
+        ).build()
 
         val notification = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("نوفا شغال")
             .setContentText("قول: سامعني ثم الأمر")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(openPi)
+            .addAction(listenAction)
             .addAction(stopAction)
             .setOngoing(true)
             .build()
@@ -228,13 +326,24 @@ class ListeningService : Service() {
             return
         }
         lastEvent = SystemClock.elapsedRealtime()
+
+        // كلمات بنقول للمحرك يدوّر عليها بأولوية: كلمة النداء وأوامرك
+        val bias = arrayListOf(
+            "سامعني", "سامعك", "يا نوفا", "نوفا", "افتح", "اقفل الشاشة",
+            "ارجع", "انزل", "اطلع", "اضغط على"
+        )
+        for (c in CustomCommands.all(this)) bias.add(c.phrase)
+
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-EG")
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+            if (Build.VERSION.SDK_INT >= 33) {
+                putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, bias)
+            }
         }
         try {
             ensureRecognizer().startListening(intent)
@@ -251,6 +360,27 @@ class ListeningService : Service() {
         handler.postDelayed(restart, delayMs)
     }
 
+    /** نوفا جاهزة تسمع الأمر: شارة خضرا + اهتزازة، وبتنتهي بعد 10 ثواني. */
+    private fun setAwake() {
+        awakeUntil = SystemClock.elapsedRealtime() + AWAKE_MS
+        overlay.show("🎙 سامعك… قول الأمر", READY_COLOR)
+        handler.removeCallbacks(endAwake)
+        handler.postDelayed(endAwake, AWAKE_MS)
+    }
+
+    /** زرار "اسمعني": نفّذ الأمر الجاي فورًا من غير كلمة نداء. */
+    private fun listenNow() {
+        expectCommand = true
+        setAwake()
+        buzz()
+        beepIfScreenOff()
+        logHeard("🎙 اسمعني الآن")
+        NovaBus.post("🎙 سامعك… قول الأمر", "")
+        handler.removeCallbacks(restart)
+        resetRecognizer()
+        startListening()
+    }
+
     private fun onTexts(list: List<String>) {
         val now = SystemClock.elapsedRealtime()
         val joined = list.joinToString(" | ")
@@ -263,24 +393,40 @@ class ListeningService : Service() {
             val after = n.substring(m.range.last + 1).trim()
             val cmd = "$before $after".trim()
             logHeard("✅ $joined")
-            awakeUntil = now + AWAKE_MS
             beepIfScreenOff()
+            buzz()
+            setAwake()
             if (cmd.isEmpty()) {
-                NovaBus.post("اتفضل، سامعك", heard)
-                Toast.makeText(this, "اتفضل، سامعك", Toast.LENGTH_SHORT).show()
+                expectCommand = true
+                NovaBus.post("🎙 سامعك… قول الأمر", heard)
             } else {
+                expectCommand = false
                 execute(cmd, heard)
             }
             return
         }
 
-        // 2) لو لسه في نافذة الانتباه بعد النداء ومفيش ميديا شغالة، نفّذ من غير كلمة النداء
-        if (now < awakeUntil && list.isNotEmpty() && !audio.isMusicActive) {
+        // 2) لو لسه في نافذة الانتباه بعد النداء، نفّذ من غير كلمة النداء.
+        //    لو في ميديا شغالة، بنقبل بس الأمر اللي بعد النداء مباشرة.
+        val canChain = !audio.isMusicActive
+        if (now < awakeUntil && list.isNotEmpty() && (expectCommand || canChain)) {
+            expectCommand = false
             logHeard("↪ $joined")
             beepIfScreenOff()
             execute(list[0], list[0])
         } else {
             logHeard("• $joined")
+        }
+    }
+
+    /** اهتزازة قصيرة تأكدلك إن نوفا سمعتك. */
+    @Suppress("DEPRECATION")
+    private fun buzz() {
+        try {
+            val v = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            v.vibrate(VibrationEffect.createOneShot(70, VibrationEffect.DEFAULT_AMPLITUDE))
+        } catch (e: Exception) {
+            // لو الجهاز مفيهوش اهتزاز، نكمل عادي
         }
     }
 
@@ -299,7 +445,7 @@ class ListeningService : Service() {
 
     private fun execute(cmd: String, heard: String) {
         val reply = CommandProcessor.handle(this, cmd, heard)
-        awakeUntil = SystemClock.elapsedRealtime() + AWAKE_MS
+        setAwake()
         NovaBus.post(reply, heard)
         Toast.makeText(this, reply, Toast.LENGTH_SHORT).show()
     }

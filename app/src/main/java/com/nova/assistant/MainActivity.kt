@@ -29,6 +29,7 @@ class MainActivity : Activity() {
     private val red = Color.rgb(179, 39, 43)
     private val gold = Color.rgb(212, 175, 90)
     private val card = Color.rgb(30, 31, 37)
+    private val green = Color.rgb(34, 139, 74)
 
     private lateinit var state: TextView
     private lateinit var hint: TextView
@@ -103,6 +104,15 @@ class MainActivity : Activity() {
 
         toggleButton = makeButton("تشغيل نوفا", red) { onToggle() }
         root.addView(toggleButton, matchWrap().apply { topMargin = dp(20) })
+
+        root.addView(
+            makeButton("🎙 اسمعني الآن (من غير كلمة نداء)", green) { listenNow() },
+            matchWrap().apply { topMargin = dp(8) }
+        )
+        root.addView(
+            makeButton("أوامري (أضف أوامرك الخاصة)", card) { showCustomCommands() },
+            matchWrap().apply { topMargin = dp(8) }
+        )
 
         // حالة الصلاحيات
         a11yStatus = statusText()
@@ -270,6 +280,84 @@ class MainActivity : Activity() {
             }
             .setNegativeButton("مسح") { _, _ -> UnknownLog.clear(this) }
             .setNeutralButton("إغلاق", null)
+            .show()
+    }
+
+    /** نوفا تسمع الأمر فورًا من غير كلمة نداء. */
+    private fun listenNow() {
+        if (!ListeningService.isRunning) {
+            state.text = "شغّل نوفا الأول"
+            hint.text = "اضغط تشغيل نوفا"
+            return
+        }
+        startService(Intent(this, ListeningService::class.java).setAction(ListeningService.ACTION_LISTEN_NOW))
+        state.text = "🎙 سامعك… قول الأمر"
+    }
+
+    private fun showCustomCommands() {
+        val items = CustomCommands.all(this)
+        val labels = mutableListOf("➕ إضافة أمر جديد")
+        for (c in items) labels.add("🗣 ${c.phrase}")
+        AlertDialog.Builder(this)
+            .setTitle("أوامري")
+            .setItems(labels.toTypedArray()) { _, which ->
+                if (which == 0) editCustom(null) else showCustomActions(items[which - 1])
+            }
+            .setNegativeButton("إغلاق", null)
+            .show()
+    }
+
+    private fun editCustom(existing: Custom?) {
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(dp(20), dp(8), dp(20), 0)
+
+        val help = TextView(this)
+        help.text = "اكتب العبارة اللي هتقولها، وتحتها الخطوات: سطر لكل خطوة بنفس الكلام اللي بتقوله لنوفا.\n" +
+            "مثال للخطوات: افتح واتساب ثم سطر: انتظر 2 ثم سطر: اضغط على بحث"
+        help.textSize = 13f
+        box.addView(help)
+
+        val phrase = EditText(this)
+        phrase.hint = "لما أقول..."
+        phrase.setText(existing?.phrase ?: "")
+        box.addView(phrase)
+
+        val steps = EditText(this)
+        steps.hint = "ينفّذ... (سطر لكل خطوة)"
+        steps.minLines = 4
+        steps.gravity = Gravity.TOP
+        steps.setText(existing?.steps?.joinToString("\n") ?: "")
+        box.addView(steps)
+
+        AlertDialog.Builder(this)
+            .setTitle(if (existing == null) "أمر جديد" else "تعديل الأمر")
+            .setView(box)
+            .setPositiveButton("حفظ") { _, _ ->
+                val p = phrase.text.toString().trim()
+                val list = steps.text.toString().lines().map { it.trim() }.filter { it.isNotEmpty() }
+                if (p.isEmpty() || list.isEmpty()) {
+                    Toast.makeText(this, "لازم تكتب العبارة والخطوات", Toast.LENGTH_SHORT).show()
+                } else {
+                    CustomCommands.save(this, Custom(p, list), existing?.phrase)
+                    Toast.makeText(this, "اتحفظ", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun showCustomActions(c: Custom) {
+        val message = "لما تقول: ${c.phrase}\n\n" + c.steps.joinToString("\n") { "• $it" }
+        AlertDialog.Builder(this)
+            .setTitle("أمر مخصص")
+            .setMessage(message)
+            .setPositiveButton("جرّبه") { _, _ -> state.text = CommandProcessor.runMacro(this, c) }
+            .setNeutralButton("تعديل") { _, _ -> editCustom(c) }
+            .setNegativeButton("حذف") { _, _ ->
+                CustomCommands.delete(this, c.phrase)
+                Toast.makeText(this, "اتحذف", Toast.LENGTH_SHORT).show()
+            }
             .show()
     }
 

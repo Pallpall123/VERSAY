@@ -9,8 +9,12 @@ import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.view.KeyEvent
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * بيفهم الأمر المكتوب (الناتج من التعرف على الكلام) وينفذه.
@@ -93,9 +97,20 @@ object CommandProcessor {
         listOf("الشاشه", "الموبايل", "الموبيل", "الهاتف", "التليفون", "الجهاز", "الفون")
 
     /** raw = الأمر، original = الجملة الأصلية زي ما اتسمعت (بتتستخدم في الكتابة عشان الحروف تفضل سليمة). */
-    fun handle(context: Context, raw: String, original: String = raw): String {
+    fun handle(
+        context: Context,
+        raw: String,
+        original: String = raw,
+        allowCustom: Boolean = true
+    ): String {
         val q = normalize(raw)
         if (q.isEmpty()) return "ما سمعتش حاجة"
+
+        // أوامرك المخصصة الأول (تقدر تغيّر بيها أي أمر جاهز)
+        if (allowCustom) {
+            val custom = CustomCommands.match(context, q)
+            if (custom != null) return runMacro(context, custom)
+        }
 
         val a11y = NovaAccessibilityService.instance
 
@@ -226,6 +241,38 @@ object CommandProcessor {
         if (service == null) return NEED_A11Y
         if (Build.VERSION.SDK_INT < minSdk) return "الأمر ده مش مدعوم على نسخة أندرويد بتاعتك"
         return if (service.performGlobalAction(action)) okMessage else "معرفتش أنفذ الأمر"
+    }
+
+    private val macroHandler = Handler(Looper.getMainLooper())
+    private val waitRegex = Regex("^(?:انتظر|استني|استنا)\\s*(\\d+)")
+
+    private fun toAsciiDigits(s: String): String {
+        val sb = StringBuilder()
+        for (c in s) {
+            if (c in '٠'..'٩') sb.append('0' + (c - '٠')) else sb.append(c)
+        }
+        return sb.toString()
+    }
+
+    /**
+     * بينفذ أمر مخصص: كل سطر خطوة بتتنفذ زي ما لو قلتها بصوتك.
+     * بين كل خطوة وخطوة ثانية ونص، والسطر "انتظر 3" بيزود 3 ثواني.
+     */
+    fun runMacro(context: Context, cmd: Custom): String {
+        val app = context.applicationContext
+        var delay = 0L
+        for (step in cmd.steps) {
+            val line = step.trim()
+            if (line.isEmpty()) continue
+            val wait = waitRegex.find(toAsciiDigits(normalize(line)))
+            if (wait != null) {
+                delay += (wait.groupValues[1].toLongOrNull() ?: 1L) * 1000L
+                continue
+            }
+            macroHandler.postDelayed({ handle(app, line, line, false) }, delay)
+            delay += 1500L
+        }
+        return "نفّذت «${cmd.phrase}»"
     }
 
     private fun mediaKey(context: Context, keyCode: Int) {
@@ -399,6 +446,80 @@ object CommandProcessor {
                     bestScore = score
                     best = Pair(rawLabel, pkg)
                 }
+            }
+        }
+        return best
+    }
+}
+
+/** أمر مخصص: لما تقول phrase بتتنفذ steps واحدة ورا التانية. */
+data class Custom(val phrase: String, val steps: List<String>)
+
+/** تخزين الأوامر المخصصة اللي بتضيفها بنفسك. */
+object CustomCommands {
+    private const val PREFS = "nova_custom"
+    private const val KEY = "items"
+
+    fun all(context: Context): List<Custom> {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY, "[]") ?: "[]"
+        val result = mutableListOf<Custom>()
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val stepsArr = o.getJSONArray("steps")
+                val steps = mutableListOf<String>()
+                for (j in 0 until stepsArr.length()) steps.add(stepsArr.getString(j))
+                result.add(Custom(o.getString("phrase"), steps))
+            }
+        } catch (e: Exception) {
+            // لو البيانات بايظة نرجّع اللي قدرنا نقراه
+        }
+        return result
+    }
+
+    private fun write(context: Context, items: List<Custom>) {
+        val arr = JSONArray()
+        for (c in items) {
+            val o = JSONObject()
+            o.put("phrase", c.phrase)
+            o.put("steps", JSONArray(c.steps))
+            arr.put(o)
+        }
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY, arr.toString())
+            .apply()
+    }
+
+    /** بيحفظ أمر جديد. replacing = العبارة القديمة لو بتعدّل أمر موجود. */
+    fun save(context: Context, item: Custom, replacing: String? = null) {
+        val newKey = CommandProcessor.normalize(item.phrase)
+        val oldKey = if (replacing != null) CommandProcessor.normalize(replacing) else newKey
+        val items = all(context).filter {
+            val k = CommandProcessor.normalize(it.phrase)
+            k != newKey && k != oldKey
+        }.toMutableList()
+        items.add(item)
+        write(context, items)
+    }
+
+    fun delete(context: Context, phrase: String) {
+        val key = CommandProcessor.normalize(phrase)
+        write(context, all(context).filter { CommandProcessor.normalize(it.phrase) != key })
+    }
+
+    /** أطول عبارة محفوظة موجودة في كلامك. */
+    fun match(context: Context, q: String): Custom? {
+        var best: Custom? = null
+        var bestLen = 0
+        for (c in all(context)) {
+            val p = CommandProcessor.normalize(c.phrase)
+            if (p.isEmpty()) continue
+            if ((q == p || q.contains(p)) && p.length > bestLen) {
+                best = c
+                bestLen = p.length
             }
         }
         return best
