@@ -148,6 +148,93 @@ class NovaAccessibilityService : AccessibilityService() {
         }
     }
 
+    /** ضغطتين سريعتين في نقطة من الشاشة (نسبة من العرض والطول). بتقدّم أو ترجّع الفيديو في يوتيوب وأغلب المشغلات. */
+    private fun doubleTap(xFrac: Float, yFrac: Float): Boolean {
+        val dm = resources.displayMetrics
+        val x = dm.widthPixels * xFrac
+        val y = dm.heightPixels * yFrac
+        val p1 = Path().apply { moveTo(x, y) }
+        val p2 = Path().apply { moveTo(x, y) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(p1, 0, 40))
+            .addStroke(GestureDescription.StrokeDescription(p2, 130, 40))
+            .build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    private fun tapOnce(xFrac: Float, yFrac: Float): Boolean {
+        val dm = resources.displayMetrics
+        val p = Path().apply { moveTo(dm.widthPixels * xFrac, dm.heightPixels * yFrac) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(p, 0, 40))
+            .build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    /** يقدّم أو يرجّع الفيديو. كل ضغطتين = 10 ثواني تقريبًا. */
+    fun seek(forward: Boolean, doubles: Int): Boolean {
+        val landscape =
+            resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        val y = if (landscape) 0.5f else 0.3f
+        val x = if (forward) 0.82f else 0.18f
+        val n = doubles.coerceIn(1, 9)
+        for (i in 0 until n) {
+            mainHandler.postDelayed({ doubleTap(x, y) }, i * 380L)
+        }
+        return true
+    }
+
+    private val fullscreenOn = listOf(
+        "ملء الشاشه", "وضع ملء الشاشه", "enter fullscreen", "full screen", "fullscreen", "تكبير"
+    )
+    private val fullscreenOff = listOf(
+        "الخروج من وضع ملء الشاشه", "الخروج من ملء الشاشه", "exit fullscreen",
+        "exit full screen", "تصغير", "minimize"
+    )
+
+    private fun clickAny(labels: List<String>): Boolean = labels.any { clickByText(it) }
+
+    /**
+     * يكبّر الفيديو لملء الشاشة أو يصغّره. أزرار المشغل بتختفي وانت مش لامسه،
+     * فلو الزرار مش ظاهر بنلمس الفيديو الأول عشان تظهر الأزرار وبعدين نجرب تاني.
+     */
+    fun fullscreen(enter: Boolean): Boolean {
+        val labels = if (enter) fullscreenOn else fullscreenOff
+        if (clickAny(labels)) return true
+        val landscape =
+            resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        tapOnce(0.5f, if (landscape) 0.5f else 0.3f)
+        mainHandler.postDelayed({ clickAny(labels) }, 700)
+        return true
+    }
+
+    /** يضغط Enter/بحث على لوحة المفاتيح (أندرويد 11 وأحدث بس). */
+    private fun pressEnter(): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < 30) return false
+        val node = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+        return node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+    }
+
+    /** بحث جوه التطبيق المفتوح: يضغط على أيقونة البحث، يكتب الكلمة، ويدوس Enter. */
+    fun searchInApp(query: String): Boolean {
+        if (query.isBlank()) return false
+        val hasFocus = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) != null
+        if (!hasFocus) {
+            if (!clickAny(listOf("بحث", "search", "ابحث"))) return false
+        }
+        val delay = if (hasFocus) 0L else 800L
+        mainHandler.postDelayed({
+            val typed = typeText(query)
+            if (!typed) {
+                // الخانة ممكن تتأخر تظهر، نجرب تاني
+                mainHandler.postDelayed({ typeText(query); pressEnter() }, 700)
+            } else {
+                mainHandler.postDelayed({ pressEnter() }, 500)
+            }
+        }, delay)
+        return true
+    }
+
     /** يكتب في خانة الكتابة اللي عليها الفوكس (بيضيف على اللي مكتوب). */
     fun typeText(text: String): Boolean {
         val node = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
