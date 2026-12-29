@@ -101,10 +101,15 @@ object CommandProcessor {
         context: Context,
         raw: String,
         original: String = raw,
-        allowCustom: Boolean = true
+        allowCustom: Boolean = true,
+        // strict: وضع الأوامر بدون كلمة نداء وفيه فيديو شغال. بينفذ أوامر التحكم بس،
+        // وبيتجاهل فتح التطبيقات والبحث والكتابة، عشان كلام الفيديو ما ينفذش حاجة. بيرجّع "" لو مفيش أمر.
+        strict: Boolean = false
     ): String {
         val q = normalize(raw)
-        if (q.isEmpty()) return "ما سمعتش حاجة"
+        if (q.isEmpty()) return if (strict) "" else "ما سمعتش حاجة"
+        // في الوضع من غير نداء: الأوامر القصيرة بس، وكلام الفيديو الطويل يتجاهل
+        if (strict && q.split(" ").size > 5) return ""
 
         // أوامرك المخصصة الأول (تقدر تغيّر بيها أي أمر جاهز)
         if (allowCustom) {
@@ -152,6 +157,12 @@ object CommandProcessor {
             return global(a11y, AccessibilityService.GLOBAL_ACTION_HOME, 1, "رجعت للشاشة الرئيسية")
         }
 
+        // تقديم وتأخير الفيديو: "قدم الفيديو شوية" "ارجعه 10 ثواني" "ورا شوية"
+        seekCommand(q, a11y, context)?.let { return it }
+
+        // تكبير الشاشة للفيديو أو تصغيرها
+        fullscreenCommand(q, a11y)?.let { return it }
+
         // رجوع
         if (q.startsWith("ارجع") || q.contains("رجوع") || q == "ورا") {
             return global(a11y, AccessibilityService.GLOBAL_ACTION_BACK, 1, "رجعت")
@@ -198,6 +209,23 @@ object CommandProcessor {
         if (words.size <= 5) {
             val nav = navigation(context, q, words, a11y)
             if (nav != null) return nav
+        }
+
+        // في وضع الأوامر من غير نداء: لو الجملة مش أمر تحكم نتجاهلها بصمت
+        if (strict) {
+            val inApp = inAppSearchQuery(original)
+            if (inApp != null) {
+                if (a11y == null) return NEED_A11Y
+                return if (a11y.searchInApp(inApp)) "بدور في التطبيق على $inApp" else "ملقيتش زرار البحث"
+            }
+            return ""
+        }
+
+        // بحث جوه التطبيق المفتوح: "دور هنا على كذا" أو "ابحث في التطبيق عن كذا"
+        val inAppQuery = inAppSearchQuery(original)
+        if (inAppQuery != null) {
+            if (a11y == null) return NEED_A11Y
+            return if (a11y.searchInApp(inAppQuery)) "بدور في التطبيق على $inAppQuery" else "ملقيتش زرار البحث"
         }
 
         // كتابة في الخانة المفتوحة
@@ -289,6 +317,77 @@ object CommandProcessor {
             delay += 1500L
         }
         return "نفّذت «${cmd.phrase}»"
+    }
+
+    private val inAppMarker = Regex("(?:^|\\s)(?:في التطبيق|جوه التطبيق|فالتطبيق|في البرنامج|هنا)(?=\\s|$)")
+    private val searchVerb = Regex("^\\s*(?:دورلي|ابحثلي|دور|ابحث|بحث)\\s*")
+    private val searchPrep = Regex("^\\s*(?:على|علي|عن)\\s+")
+
+    /** لو الجملة بحث جوه التطبيق بترجّع كلمة البحث، غير كده null. بتشتغل على الجملة الأصلية عشان الحروف تفضل سليمة. */
+    private fun inAppSearchQuery(original: String): String? {
+        val o = original.trim()
+        if (!searchVerb.containsMatchIn(o)) return null
+        if (!inAppMarker.containsMatchIn(normalize(o))) return null
+        var s = searchVerb.replace(o, "")
+        s = Regex("(?:^|\\s)(?:في التطبيق|جوه التطبيق|فالتطبيق|في البرنامج|هنا)(?=\\s|$)").replace(s, " ")
+        s = searchPrep.replace(s.trim(), "")
+        s = s.replace(Regex("\\s+(?:في|علي)\\s*$"), "").trim()
+        return s.ifEmpty { null }
+    }
+
+    /** تقديم وتأخير الفيديو. بترجّع null لو الجملة مش كده. */
+    private fun seekCommand(q: String, a11y: NovaAccessibilityService?, context: Context): String? {
+        val words = q.split(" ")
+        if (words.size > 6) return null
+        val fwdWords = setOf("قدم", "قدمه", "قدمها", "قدملي", "لقدام", "تقديم")
+        val backWords = setOf("ارجعه", "ارجعها", "رجعه", "رجعها", "لورا")
+        val hint = listOf("الفيديو", "الاغنيه", "ثواني", "ثانيه", "شويه", "دقيقه", "دقايق", "كتير")
+        val hasHint = hint.any { q.contains(it) } || Regex("\\d").containsMatchIn(toAsciiDigits(q))
+
+        // "ارجع" أو "ورا" لوحدهم = رجوع للخلف في التطبيق. مع تلميح (شوية، الفيديو، 10 ثواني) = تأخير الفيديو.
+        val forward = words.any { it in fwdWords }
+        val back = words.any { it in backWords } ||
+            (words[0] in setOf("ارجع", "رجع", "رجعي", "ورا") && words.size > 1 && hasHint)
+        if (forward == back) return null
+
+        val digits = Regex("(\\d+)").find(toAsciiDigits(q))?.groupValues?.get(1)?.toIntOrNull()
+        var seconds = when {
+            digits != null && (q.contains("دقيقه") || q.contains("دقايق")) -> digits * 60
+            digits != null -> digits
+            q.contains("دقيقه") -> 60
+            q.contains("كتير") -> 30
+            else -> 10
+        }
+        if (seconds < 1) seconds = 10
+        val doubles = Math.ceil(seconds / 10.0).toInt().coerceIn(1, 9)
+        val isForward = forward
+
+        if (a11y == null) {
+            mediaKey(
+                context,
+                if (isForward) KeyEvent.KEYCODE_MEDIA_FAST_FORWARD else KeyEvent.KEYCODE_MEDIA_REWIND
+            )
+            return if (isForward) "قدّمت" else "رجّعت"
+        }
+        a11y.seek(isForward, doubles)
+        return if (isForward) "قدّمت ${doubles * 10} ثانية تقريبًا" else "رجّعت ${doubles * 10} ثانية تقريبًا"
+    }
+
+    /** تكبير الشاشة لملء الشاشة وتصغيرها. */
+    private fun fullscreenCommand(q: String, a11y: NovaAccessibilityService?): String? {
+        val words = q.split(" ")
+        if (words.size > 6) return null
+        val screen = q.contains("الشاشه") || q.contains("ملء") || q.contains("فول سكرين") || q.contains("فل سكرين")
+        if (!screen) return null
+        val big = listOf("كبر", "اكبر", "كبري", "ملء", "ملي", "كامله", "كامل", "فول", "فل", "وسع")
+            .any { w -> words.any { it.startsWith(w) } }
+        val small = listOf("صغر", "اصغر", "صغري", "عاديه", "ارجع", "اخرج", "الغي")
+            .any { w -> words.any { it.startsWith(w) } }
+        if (!big && !small) return null
+        if (a11y == null) return NEED_A11Y
+        val enter = big && !small
+        a11y.fullscreen(enter)
+        return if (enter) "بكبّر الشاشة" else "بصغّر الشاشة"
     }
 
     private fun mediaKey(context: Context, keyCode: Int) {
