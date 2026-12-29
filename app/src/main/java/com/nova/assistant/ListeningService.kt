@@ -154,7 +154,7 @@ class ListeningService : Service() {
 
         private const val CHANNEL_ID = "nova_listening"
         private const val NOTIFICATION_ID = 1
-        private const val AWAKE_MS = 10000L
+        private const val AWAKE_MS = 20000L
         private const val WATCHDOG_MS = 6000L
         private const val HANG_MS = 12000L
 
@@ -445,13 +445,14 @@ class ListeningService : Service() {
         }
 
         // 2) لو لسه في نافذة الانتباه بعد النداء، نفّذ من غير كلمة النداء.
-        //    لو في ميديا شغالة، بنقبل بس الأمر اللي بعد النداء مباشرة.
-        val canChain = !audio.isMusicActive
-        if (now < awakeUntil && list.isNotEmpty() && (expectCommand || canChain)) {
+        //    لو في ميديا شغالة بنقبل أوامر التحكم القصيرة بس (تقديم، تالي، انزل...) وبنتجاهل أي كلام تاني
+        //    عشان صوت الفيديو نفسه ما ينفذش حاجة.
+        if (now < awakeUntil && list.isNotEmpty()) {
+            val strict = audio.isMusicActive && !expectCommand
             expectCommand = false
-            logHeard("↪ $joined")
-            beepIfScreenOff()
-            execute(list[0], list[0])
+            val ran = execute(list[0], list[0], strict)
+            if (ran) beepIfScreenOff()
+            logHeard(if (ran) "↪ $joined" else "• $joined")
         } else {
             logHeard("• $joined")
         }
@@ -481,11 +482,14 @@ class ListeningService : Service() {
         }
     }
 
-    private fun execute(cmd: String, heard: String) {
-        val reply = CommandProcessor.handle(this, cmd, heard)
+    /** بيرجّع false لو الأمر اتجاهل (في وضع الفيديو الشغال ومكانش أمر تحكم). */
+    private fun execute(cmd: String, heard: String, strict: Boolean = false): Boolean {
+        val reply = CommandProcessor.handle(this, cmd, heard, strict = strict)
+        if (reply.isEmpty()) return false
         setAwake()
         NovaBus.post(reply, heard)
         Toast.makeText(this, reply, Toast.LENGTH_SHORT).show()
+        return true
     }
 
     private val listener = object : RecognitionListener {
