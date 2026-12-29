@@ -246,6 +246,15 @@ object CommandProcessor {
     private val macroHandler = Handler(Looper.getMainLooper())
     private val waitRegex = Regex("^(?:انتظر|استني|استنا)\\s*(\\d+)")
 
+    // خطوة "تطبيق: اسم (package)" بتفتح التطبيق المحدد بالظبط من غير تخمين
+    private val appStepRegex = Regex("^تطبيق:.*\\(([A-Za-z0-9_.]+)\\)\\s*$")
+
+    private fun openPackage(context: Context, pkg: String): String {
+        val intent = context.packageManager.getLaunchIntentForPackage(pkg)
+            ?: return "معرفتش أفتح التطبيق"
+        return launch(context, intent, "فتحت التطبيق")
+    }
+
     private fun toAsciiDigits(s: String): String {
         val sb = StringBuilder()
         for (c in s) {
@@ -264,6 +273,13 @@ object CommandProcessor {
         for (step in cmd.steps) {
             val line = step.trim()
             if (line.isEmpty()) continue
+            val appStep = appStepRegex.find(line)
+            if (appStep != null) {
+                val pkg = appStep.groupValues[1]
+                macroHandler.postDelayed({ openPackage(app, pkg) }, delay)
+                delay += 1500L
+                continue
+            }
             val wait = waitRegex.find(toAsciiDigits(normalize(line)))
             if (wait != null) {
                 delay += (wait.groupValues[1].toLongOrNull() ?: 1L) * 1000L

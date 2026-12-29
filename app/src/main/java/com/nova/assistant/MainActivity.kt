@@ -20,6 +20,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 
@@ -113,6 +114,19 @@ class MainActivity : Activity() {
             makeButton("أوامري (أضف أوامرك الخاصة)", card) { showCustomCommands() },
             matchWrap().apply { topMargin = dp(8) }
         )
+
+        val muteSwitch = Switch(this)
+        muteSwitch.text = "كتم بيب الاستماع (تجريبي)"
+        muteSwitch.setTextColor(Color.LTGRAY)
+        muteSwitch.isChecked = getSharedPreferences("nova_prefs", Context.MODE_PRIVATE)
+            .getBoolean("mute_beep", true)
+        muteSwitch.setOnCheckedChangeListener { _, checked ->
+            getSharedPreferences("nova_prefs", Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("mute_beep", checked)
+                .apply()
+        }
+        root.addView(muteSwitch, matchWrap().apply { topMargin = dp(16) })
 
         // حالة الصلاحيات
         a11yStatus = statusText()
@@ -313,8 +327,9 @@ class MainActivity : Activity() {
         box.setPadding(dp(20), dp(8), dp(20), 0)
 
         val help = TextView(this)
-        help.text = "اكتب العبارة اللي هتقولها، وتحتها الخطوات: سطر لكل خطوة بنفس الكلام اللي بتقوله لنوفا.\n" +
-            "مثال للخطوات: افتح واتساب ثم سطر: انتظر 2 ثم سطر: اضغط على بحث"
+        help.text = "اكتب العبارة اللي هتقولها، وتحتها الخطوات: سطر لكل خطوة.\n" +
+            "لفتح تطبيق بعينه اضغط \"اختيار تطبيق من القايمة\" (أدق من كتابة اسمه).\n" +
+            "مثال: تطبيق من القايمة، ثم سطر: انتظر 2، ثم سطر: اضغط على بحث"
         help.textSize = 13f
         box.addView(help)
 
@@ -330,6 +345,11 @@ class MainActivity : Activity() {
         steps.setText(existing?.steps?.joinToString("\n") ?: "")
         box.addView(steps)
 
+        val pickButton = Button(this)
+        pickButton.text = "➕ اختيار تطبيق من القايمة"
+        pickButton.setOnClickListener { pickApp(steps) }
+        box.addView(pickButton)
+
         AlertDialog.Builder(this)
             .setTitle(if (existing == null) "أمر جديد" else "تعديل الأمر")
             .setView(box)
@@ -342,6 +362,26 @@ class MainActivity : Activity() {
                     CustomCommands.save(this, Custom(p, list), existing?.phrase)
                     Toast.makeText(this, "اتحفظ", Toast.LENGTH_SHORT).show()
                 }
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    /** بيختار تطبيق من المثبّتين ويضيف سطر خطوته في آخر الخطوات. */
+    private fun pickApp(target: EditText) {
+        val pm = packageManager
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = pm.queryIntentActivities(launcher, 0)
+            .map { Pair(it.loadLabel(pm).toString(), it.activityInfo.packageName) }
+            .distinctBy { it.second }
+            .sortedBy { it.first.lowercase() }
+        AlertDialog.Builder(this)
+            .setTitle("اختار التطبيق")
+            .setItems(apps.map { it.first }.toTypedArray()) { _, which ->
+                val app = apps[which]
+                val line = "تطبيق: ${app.first} (${app.second})"
+                val current = target.text.toString()
+                target.setText(if (current.isBlank()) line else current.trimEnd() + "\n" + line)
             }
             .setNegativeButton("إلغاء", null)
             .show()
