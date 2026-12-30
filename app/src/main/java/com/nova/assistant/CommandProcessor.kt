@@ -106,6 +106,7 @@ object CommandProcessor {
         // وبيتجاهل فتح التطبيقات والبحث والكتابة، عشان كلام الفيديو ما ينفذش حاجة. بيرجّع "" لو مفيش أمر.
         strict: Boolean = false
     ): String {
+        if (allowCustom) keepPaused = false
         val q = normalize(raw)
         if (q.isEmpty()) return if (strict) "" else "ما سمعتش حاجة"
         // في الوضع من غير نداء: الأوامر القصيرة بس، وكلام الفيديو الطويل يتجاهل
@@ -129,6 +130,7 @@ object CommandProcessor {
 
         // قفل الشاشة
         if (lockVerbs.any { q.contains(it) } && deviceWords.any { q.contains(it) }) {
+            keepPaused = true
             return global(a11y, AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN, 28, "قفلت الشاشة")
         }
 
@@ -154,8 +156,12 @@ object CommandProcessor {
         if (q.contains("الرئيسيه") || q == "هوم" || q.endsWith(" هوم") ||
             q.contains("اقفل التطبيق") || q.contains("اقفل البرنامج") || q == "اخرج"
         ) {
+            keepPaused = true
             return global(a11y, AccessibilityService.GLOBAL_ACTION_HOME, 1, "رجعت للشاشة الرئيسية")
         }
+
+        // أوامر الفيديو العامة: تشغيل، إيقاف، مؤقت إيقاف، صوت، لايك، اشتراك، ترجمة...
+        mediaCommands(context, q, a11y, strict)?.let { return it }
 
         // تقديم وتأخير الفيديو: "قدم الفيديو شوية" "ارجعه 10 ثواني" "ورا شوية"
         seekCommand(q, a11y, context)?.let { return it }
@@ -165,6 +171,7 @@ object CommandProcessor {
 
         // رجوع
         if (q.startsWith("ارجع") || q.contains("رجوع") || q == "ورا") {
+            keepPaused = true
             return global(a11y, AccessibilityService.GLOBAL_ACTION_BACK, 1, "رجعت")
         }
 
@@ -249,12 +256,16 @@ object CommandProcessor {
                 "https://www.google.com/search?q=" + Uri.encode(query)
             }
             val msg = if (yt) "بدور في يوتيوب على $query" else "بدور على $query"
+            keepPaused = true
             return launch(context, Intent(Intent.ACTION_VIEW, Uri.parse(url)), msg)
         }
 
         // فتح تطبيق
         val m = openRegex.find(q)
-        if (m != null) return openApp(context, m.groupValues[1])
+        if (m != null) {
+            keepPaused = true
+            return openApp(context, m.groupValues[1])
+        }
 
         UnknownLog.add(context, original)
         return "مفهمتش الأمر: $raw"
@@ -296,6 +307,7 @@ object CommandProcessor {
      * بين كل خطوة وخطوة ثانية ونص، والسطر "انتظر 3" بيزود 3 ثواني.
      */
     fun runMacro(context: Context, cmd: Custom): String {
+        keepPaused = true
         val app = context.applicationContext
         var delay = 0L
         for (step in cmd.steps) {
@@ -390,6 +402,181 @@ object CommandProcessor {
         return if (enter) "بكبّر الشاشة" else "بصغّر الشاشة"
     }
 
+    /** لما الأمر يخلي الميديا تفضل واقفة (وقف، قفل، رئيسية، فتح تطبيق)، الخدمة ما بترجّعش التشغيل بعده. */
+    @Volatile
+    var keepPaused = false
+
+    fun mediaPause(context: Context) = mediaKey(context, KeyEvent.KEYCODE_MEDIA_PAUSE)
+    fun mediaPlay(context: Context) = mediaKey(context, KeyEvent.KEYCODE_MEDIA_PLAY)
+
+    private val timerHandler = Handler(Looper.getMainLooper())
+    private var sleepTimer: Runnable? = null
+
+    private class Btn(
+        val name: String,
+        val triggers: List<String>,
+        val labels: List<String>,
+        val avoid: List<String>,
+        val reveal: Boolean,
+        val done: String
+    )
+
+    private val buttons = listOf(
+        Btn("ديسلايك", listOf("ديسلايك", "ديس لايك", "dislike"),
+            listOf("لم يعجبني", "عدم الاعجاب", "dislike"), emptyList(), false, "ضغطت ديسلايك"),
+        Btn("لايك", listOf("لايك", "اعجبني", "اعجاب", "اعجبه"),
+            listOf("اعجبني", "like this video", "like"),
+            listOf("dislike", "لم يعجبني", "عدم الاعجاب"), false, "ضغطت لايك"),
+        Btn("اشتراك", listOf("اشترك", "اشتراك"),
+            listOf("اشترك", "اشتراك", "subscribe"),
+            listOf("unsubscribe", "subscribed", "الغاء", "مشترك"), false, "اشتركت"),
+        Btn("حفظ", listOf("احفظ", "احفظه", "احفظها", "حفظ", "ضفه", "ضيفه"),
+            listOf("حفظ", "save", "المشاهده لاحقا", "watch later"), emptyList(), false, "ضغطت حفظ"),
+        Btn("مشاركة", listOf("شير", "شارك", "شاركه", "مشاركه"),
+            listOf("مشاركه", "share", "شير"), emptyList(), false, "ضغطت مشاركة"),
+        Btn("التعليقات", listOf("التعليقات", "تعليقات", "الكومنتات", "كومنتات", "الكومنت"),
+            listOf("التعليقات", "تعليقات", "comments", "comment"), emptyList(), false, "فتحت التعليقات"),
+        Btn("الترجمة", listOf("الترجمه", "ترجمه", "الترجمات", "سبتايتل", "subtitles", "captions"),
+            listOf("الترجمه", "ترجمه", "الترجمات", "ترجمات", "subtitles", "captions", "closed captions"),
+            emptyList(), true, "ضغطت زرار الترجمة"),
+        Btn("التشغيل التلقائي", listOf("التشغيل التلقائي", "اوتو بلاي", "autoplay"),
+            listOf("التشغيل التلقائي", "autoplay"), emptyList(), true, "ضغطت التشغيل التلقائي"),
+        Btn("المكتبة", listOf("المكتبه", "مكتبتي", "قوائم التشغيل", "المحفوظات"),
+            listOf("المكتبه", "library", "قوائم التشغيل", "playlists", "المحفوظات"), emptyList(), false, "فتحت المكتبة")
+    )
+
+    /** "نص ساعة" و"10 دقايق" و"ساعتين" إلخ. بترجّع ملّي ثانية أو null. */
+    private fun parseDuration(rest: String): Long? {
+        val s = toAsciiDigits(rest)
+        val n = Regex("(\\d+)").find(s)?.groupValues?.get(1)?.toLongOrNull()
+        val min = 60_000L
+        val ms = when {
+            s.contains("ربع ساعه") -> 15 * min
+            s.contains("نص ساعه") || s.contains("نصف ساعه") -> 30 * min
+            s.contains("ساعتين") -> 120 * min
+            s.contains("ساعات") && n != null -> n * 60 * min
+            s.contains("ساعه") -> (n ?: 1L) * 60 * min
+            s.contains("دقيقتين") -> 2 * min
+            s.contains("دقيق") || s.contains("دقايق") -> (n ?: return null) * min
+            s.contains("ثاني") || s.contains("ثواني") -> (n ?: return null) * 1000L
+            else -> return null
+        }
+        return if (ms in 1000L..(6 * 60 * min)) ms else null
+    }
+
+    /**
+     * أوامر الفيديو العامة اللي بتشتغل في أي تطبيق: مؤقت الإيقاف، تشغيل، إيقاف، إغلاق المشغل،
+     * كتم الصوت، وأزرار (لايك، اشتراك، حفظ، مشاركة، تعليقات، ترجمة). بترجّع null لو الجملة مش منها.
+     */
+    private fun mediaCommands(
+        context: Context,
+        q: String,
+        a11y: NovaAccessibilityService?,
+        strict: Boolean
+    ): String? {
+        val words = q.split(" ")
+        if (words.size > 7) return null
+        val first = words[0]
+
+        // مؤقت: "وقف الفيديو بعد نص ساعة"
+        if (first in setOf("وقف", "اوقف", "اقفل", "طفي", "وقفلي") && q.contains("بعد")) {
+            val ms = parseDuration(q.substringAfter("بعد")) ?: return "اقفل بعد قد إيه؟ قول مثلًا: وقف الفيديو بعد نص ساعة"
+            val app = context.applicationContext
+            sleepTimer?.let { timerHandler.removeCallbacks(it) }
+            val r = Runnable { mediaPause(app); sleepTimer = null }
+            sleepTimer = r
+            timerHandler.postDelayed(r, ms)
+            keepPaused = true
+            return "تمام، هوقف التشغيل بعد ${ms / 60_000} دقيقة"
+        }
+        if (q.contains("الغي") && (q.contains("المؤقت") || q.contains("المنبه") || q.contains("العد"))) {
+            sleepTimer?.let { timerHandler.removeCallbacks(it) }
+            sleepTimer = null
+            return "لغيت المؤقت"
+        }
+
+        // تشغيل: "شغل الفيديو" "كمل" "شغل تاني" "ارجع كمل" (مش فتح تطبيق)
+        val mediaNouns = setOf(
+            "الفيديو", "فيديو", "الاغنيه", "اغنيه", "الاغاني", "المقطع", "التشغيل",
+            "تاني", "تانيه", "كمان", "الصوت"
+        )
+        val playVerbs = setOf("شغل", "شغلي", "كمل", "استانف", "ابدا", "ابدأ", "شغله", "شغلها")
+        if ((first in playVerbs && words.drop(1).all { it in mediaNouns }) ||
+            (first == "ارجع" && words.size == 2 && words[1] == "كمل")
+        ) {
+            mediaPlay(context)
+            return "شغلت"
+        }
+
+        // إيقاف مؤقت: "وقف شوية" "اعمل بوز" "خد بريك"
+        val pauseNouns = setOf(
+            "الفيديو", "فيديو", "الاغنيه", "المقطع", "شويه", "شويا", "مؤقت", "مؤقتا", "ثانيه",
+            "دقيقه", "التشغيل", "لحظه"
+        )
+        if ((first in setOf("وقف", "اوقف", "وقفه", "استني", "استنا", "بوز") &&
+                words.drop(1).all { it in pauseNouns }) ||
+            q in setOf("اعمل بوز", "خد بوز", "خد بريك", "بريك", "ايقاف مؤقت")
+        ) {
+            keepPaused = true
+            mediaPause(context)
+            return "وقفت"
+        }
+
+        // إغلاق المشغل
+        val closeVideo = listOf(
+            "اقفل الفيديو", "اقفل المشغل", "اطلع من المشغل", "اطلع من الفيديو",
+            "اخرج من الفيديو", "اخرج من المشغل", "سكر الفيديو"
+        )
+        if (closeVideo.any { q.contains(it) }) {
+            keepPaused = true
+            return global(a11y, AccessibilityService.GLOBAL_ACTION_BACK, 1, "قفلت الفيديو")
+        }
+
+        // الصوت: كتم وإلغاء الكتم وأعلى مستوى
+        if (q.contains("الصوت") && words.size <= 5) {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val max = (q.contains("علي") || q.contains("ارفع")) &&
+                listOf("الاخر", "اخره", "اقصي", "الاخير").any { q.contains(it) }
+            when {
+                max -> {
+                    am.setStreamVolume(
+                        AudioManager.STREAM_MUSIC,
+                        am.getStreamMaxVolume(AudioManager.STREAM_MUSIC),
+                        AudioManager.FLAG_SHOW_UI
+                    )
+                    return "رفعت الصوت لآخره"
+                }
+                listOf("رجع", "فك", "الغي", "شغل").any { q.contains(it) } -> {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI)
+                    return "رجعت الصوت"
+                }
+                listOf("اكتم", "كتم", "اقفل", "اسكت").any { q.contains(it) } -> {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
+                    return "كتمت الصوت"
+                }
+            }
+        }
+
+        // أزرار الفيديو. من غير كلمة نداء (والفيديو شغال) بنتجاهلها، عشان صاحب القناة لما يقول "اشترك" ما يشتركش.
+        if (!strict) {
+            // أمان: إلغاء الاشتراك مش بالصوت
+            if (q.contains("الغ") && (q.contains("اشتراك") || q.contains("اشترك"))) {
+                return "إلغاء الاشتراك اعمله بإيدك، مش بالصوت"
+            }
+            // اختيار لغة الترجمة محتاج قايمة، لسه مش متاح
+            val langWord = listOf("عربي", "انجليزي", "لغه", "لغة").any { q.contains(it) }
+            val hit = buttons.firstOrNull { b ->
+                b.triggers.any { t -> if (t.contains(" ")) q.contains(t) else words.contains(t) }
+            }
+            if (hit != null && !(hit.name == "الترجمة" && langWord)) {
+                if (a11y == null) return NEED_A11Y
+                return if (a11y.clickButton(hit.labels, hit.avoid, hit.reveal)) hit.done
+                else "ملقيتش زرار ${hit.name} على الشاشة"
+            }
+        }
+        return null
+    }
+
     private fun mediaKey(context: Context, keyCode: Int) {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
@@ -410,7 +597,11 @@ object CommandProcessor {
             "اكتب", "دور", "ابحث", "بحث", "افتح", "افتحلي", "شغل", "شغلي",
             "روح", "ودني", "اضغط", "دوس", "اختار"
         )
-        if (words.isNotEmpty() && words[0] in otherVerbs) return null
+        val nextPrevHint = words.any {
+            it.startsWith("بعده") || it.startsWith("قبله") || it == "جاي" || it == "الجاي" ||
+                it == "فات" || it.startsWith("التالي") || it.startsWith("السابق")
+        }
+        if (!nextPrevHint && words.isNotEmpty() && words[0] in otherVerbs) return null
 
         // أول الصفحة / آخر الصفحة
         val toTop = q.contains("فوق خالص") || q.contains("اول الصفحه") || q.contains("اعلي الصفحه")
@@ -435,8 +626,8 @@ object CommandProcessor {
         }
 
         // التالي والسابق (فيديو التالي في شورتس وريلز، أو أغنية)
-        val next = has("التالي", "بعده", "الجاي")
-        val prev = has("السابق", "قبله")
+        val next = has("التالي", "بعده", "الجاي") || words.any { it == "جاي" }
+        val prev = has("السابق", "قبله") || words.any { it == "فات" || it == "فاتت" }
         if (next || prev) {
             if (q.contains("اغنيه") || q.contains("المقطع الصوتي")) {
                 mediaKey(
@@ -451,9 +642,14 @@ object CommandProcessor {
         }
 
         // تشغيل / إيقاف الفيديو أو الأغنية
-        if (has("وقف", "استني", "بوز", "كمل", "استانف")) {
-            mediaKey(context, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
-            return "تمام"
+        if (has("وقف", "استني", "بوز")) {
+            keepPaused = true
+            mediaPause(context)
+            return "وقفت"
+        }
+        if (has("كمل", "استانف")) {
+            mediaPlay(context)
+            return "كملت"
         }
 
         // سكرول
