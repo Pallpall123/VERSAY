@@ -184,8 +184,12 @@ class ListeningService : Service() {
 
     private val restart = Runnable { startListening() }
 
+    private var pausedByNova = false
+    private val resumeRunnable = Runnable { resumeMedia() }
+
     private val endAwake = Runnable {
         expectCommand = false
+        resumeMedia()
         overlay.show("●", IDLE_COLOR)
     }
 
@@ -245,6 +249,7 @@ class ListeningService : Service() {
         handler.removeCallbacks(restart)
         handler.removeCallbacks(watchdog)
         handler.removeCallbacks(endAwake)
+        resumeMedia()
         overlay.hide()
         unmuteBeep()
         wakeLock?.let { if (it.isHeld) it.release() }
@@ -406,9 +411,46 @@ class ListeningService : Service() {
         handler.postDelayed(endAwake, AWAKE_MS)
     }
 
+    /**
+     * أول ما نوفا تسمع "سامعني" بتوقف الفيديو أو الأغنية الشغالة (في أي تطبيق)،
+     * عشان صوتها ما يغطيش على صوتك، وبترجّعها بعد ما الأمر يتنفذ.
+     */
+    private fun pauseMediaIfPlaying() {
+        if (pausedByNova) return
+        if (audio.isMusicActive) {
+            CommandProcessor.mediaPause(this)
+            pausedByNova = true
+        }
+    }
+
+    private fun resumeMedia() {
+        handler.removeCallbacks(resumeRunnable)
+        if (!pausedByNova) return
+        pausedByNova = false
+        if (!audio.isMusicActive) CommandProcessor.mediaPlay(this)
+    }
+
+    private fun scheduleResume(delayMs: Long) {
+        handler.removeCallbacks(resumeRunnable)
+        handler.postDelayed(resumeRunnable, delayMs)
+    }
+
+    /** بعد الأمر: لو الأمر وقّف الميديا (وقف، قفل، رئيسية، فتح تطبيق) نسيبها واقفة، غير كده نرجّعها. */
+    private fun afterCommand() {
+        if (!pausedByNova) return
+        if (CommandProcessor.keepPaused) {
+            pausedByNova = false
+            handler.removeCallbacks(resumeRunnable)
+        } else {
+            scheduleResume(1500)
+        }
+    }
+
     /** زرار "اسمعني": نفّذ الأمر الجاي فورًا من غير كلمة نداء. */
     private fun listenNow() {
         expectCommand = true
+        pauseMediaIfPlaying()
+        scheduleResume(10000)
         setAwake()
         buzz()
         beepIfScreenOff()
@@ -434,12 +476,16 @@ class ListeningService : Service() {
             beepIfScreenOff()
             buzz()
             setAwake()
+            pauseMediaIfPlaying()
             if (cmd.isEmpty()) {
                 expectCommand = true
+                // لو ما قلتش أمر خلال 10 ثواني، الفيديو يكمل لوحده
+                scheduleResume(10000)
                 NovaBus.post("🎙 سامعك… قول الأمر", heard)
             } else {
                 expectCommand = false
                 execute(cmd, heard)
+                afterCommand()
             }
             return
         }
@@ -448,10 +494,13 @@ class ListeningService : Service() {
         //    لو في ميديا شغالة بنقبل أوامر التحكم القصيرة بس (تقديم، تالي، انزل...) وبنتجاهل أي كلام تاني
         //    عشان صوت الفيديو نفسه ما ينفذش حاجة.
         if (now < awakeUntil && list.isNotEmpty()) {
-            val strict = audio.isMusicActive && !expectCommand
+            val strict = audio.isMusicActive && !expectCommand && !pausedByNova
             expectCommand = false
             val ran = execute(list[0], list[0], strict)
-            if (ran) beepIfScreenOff()
+            if (ran) {
+                beepIfScreenOff()
+                afterCommand()
+            }
             logHeard(if (ran) "↪ $joined" else "• $joined")
         } else {
             logHeard("• $joined")
