@@ -45,10 +45,11 @@ class NovaAccessibilityService : AccessibilityService() {
     }
 
     /** يدوّر على عنصر مكتوب عليه الاسم ده في الشاشة الحالية ويضغط عليه. */
-    fun clickByText(spoken: String): Boolean {
+    fun clickByText(spoken: String, avoid: List<String> = emptyList()): Boolean {
         val root = rootInActiveWindow ?: return false
         val target = CommandProcessor.normalize(spoken)
         if (target.isEmpty()) return false
+        val avoidN = avoid.map { CommandProcessor.normalize(it) }.filter { it.isNotEmpty() }
 
         var exact: AccessibilityNodeInfo? = null
         var partial: AccessibilityNodeInfo? = null
@@ -59,7 +60,8 @@ class NovaAccessibilityService : AccessibilityService() {
             val label = CommandProcessor.normalize(
                 listOfNotNull(node.text, node.contentDescription).joinToString(" ")
             )
-            if (label.isNotEmpty()) {
+            val blocked = avoidN.any { label.contains(it) }
+            if (label.isNotEmpty() && !blocked) {
                 if (label == target) {
                     if (exact == null) exact = node
                 } else if (label.contains(target) && label.length < partialLen) {
@@ -205,6 +207,20 @@ class NovaAccessibilityService : AccessibilityService() {
             resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
         tapOnce(0.5f, if (landscape) 0.5f else 0.3f)
         mainHandler.postDelayed({ clickAny(labels) }, 700)
+        return true
+    }
+
+    /**
+     * يضغط زرار بأي اسم من القايمة (عربي أو إنجليزي). avoid = أسماء نتجنبها (زي dislike لما نقصد like).
+     * reveal = لو الزرار من أزرار المشغل اللي بتختفي، بنلمس الفيديو الأول عشان تظهر وبنجرب تاني.
+     */
+    fun clickButton(labels: List<String>, avoid: List<String>, reveal: Boolean): Boolean {
+        if (labels.any { clickByText(it, avoid) }) return true
+        if (!reveal) return false
+        val landscape =
+            resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        tapOnce(0.5f, if (landscape) 0.5f else 0.3f)
+        mainHandler.postDelayed({ labels.any { clickByText(it, avoid) } }, 700)
         return true
     }
 
