@@ -114,6 +114,12 @@ class MainActivity : Activity() {
             makeButton("أوامري (أضف أوامرك الخاصة)", card) { showCustomCommands() },
             matchWrap().apply { topMargin = dp(8) }
         )
+        root.addView(
+            makeButton("🧬 مختبر البصمة الصوتية", card) {
+                startActivity(Intent(this, VoiceLabActivity::class.java))
+            },
+            matchWrap().apply { topMargin = dp(8) }
+        )
 
         val muteSwitch = Switch(this)
         muteSwitch.text = "كتم بيب الاستماع (تجريبي)"
