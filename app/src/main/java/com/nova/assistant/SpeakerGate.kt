@@ -116,6 +116,7 @@ object SpeakerGate {
     /** درجة تشابه الصوت ببصمتك، أو null لو مفيش بصمة محفوظة. */
     fun score(context: Context, emb: FloatArray): Float? {
         val p = loadProfile(context) ?: return null
+        if (p.size != emb.size) return null // بصمة قديمة من نموذج تاني
         return cosine(p, emb)
     }
 }
