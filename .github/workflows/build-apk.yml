@@ -49,6 +49,18 @@ jobs:
           test -s app/src/main/assets/speaker_model.onnx
           ls -la app/src/main/assets
 
+      - name: Download Whisper model (اختبار فهم الكلام، اختياري)
+        continue-on-error: true
+        run: |
+          mkdir -p app/src/main/assets/whisper /tmp/whisper
+          curl -L --fail --retry 3 -o /tmp/whisper.tar.bz2 \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-small.tar.bz2
+          tar -xjf /tmp/whisper.tar.bz2 -C /tmp/whisper
+          cp "$(find /tmp/whisper -name '*encoder.int8.onnx' | head -1)" app/src/main/assets/whisper/encoder.int8.onnx
+          cp "$(find /tmp/whisper -name '*decoder.int8.onnx' | head -1)" app/src/main/assets/whisper/decoder.int8.onnx
+          cp "$(find /tmp/whisper -name '*tokens.txt' | head -1)" app/src/main/assets/whisper/tokens.txt
+          ls -la app/src/main/assets/whisper
+
       - name: Build debug APK
         run: gradle assembleDebug
 
