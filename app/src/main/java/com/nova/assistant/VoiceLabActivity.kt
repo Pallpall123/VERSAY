@@ -55,8 +55,33 @@ class VoiceLabActivity : Activity() {
         "سامعني اقفل الشاشة",
         "سامعني ارجع للرئيسية",
         "سامعني قدم الفيديو شوية",
-        "سامعني دور على أسعار الدهب"
+        "سامعني دور على أسعار الدهب",
+        "سامعني وقف الفيديو",
+        "سامعني اكتم الصوت",
+        "سامعني افتح واتساب"
     )
+
+    // ظروف التسجيل: نوّع عشان البصمة تتعوّد على صوتك في الاستخدام الحقيقي
+    private val enrollHints = listOf(
+        "قريب من الموبايل وبصوتك العادي",
+        "من بعد متر تقريبًا",
+        "بصوت واطي",
+        "والتلفزيون أو فيديو شغال بصوت واطي",
+        "من بعد متر ونص (زي ما بتكلمه وهو على الترابيزة)",
+        "قريب وبصوتك العادي",
+        "وانت ماشي في الأوضة",
+        "من بعد متر بصوتك العادي"
+    )
+
+    // اختبار موجّه: كل ضغطة بتجرّب ظرف مختلف وبتتسجل باسمه في النتايج
+    private val conditions = listOf(
+        "صوتك عادي وقريب",
+        "صوتك من بعد متر",
+        "صوتك بصوت واطي",
+        "صوتك والتلفزيون شغال",
+        "حد تاني (مش انت)"
+    )
+    private var condIdx = 0
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -116,7 +141,7 @@ class VoiceLabActivity : Activity() {
 
         // 2) التجربة
         root.addView(section("٢) جرّب الصوت"), wrap().apply { topMargin = dp(18) })
-        root.addView(btn("🧪 اتكلم 3 ثواني وشوف الدرجة", red) { verifyTest() },
+        root.addView(btn("🧪 اختبار موجّه (بيقولك الظرف قبل كل مرة)", red) { verifyTest() },
             wrap().apply { topMargin = dp(8) })
         thresholdLabel = TextView(this).apply {
             textSize = 14f
@@ -142,6 +167,11 @@ class VoiceLabActivity : Activity() {
         // 3) اختبار جوجل
         root.addView(section("٣) هل جوجل بيقبل صوت مسجّل؟ (أندرويد 13+)"), wrap().apply { topMargin = dp(18) })
         root.addView(btn("🧪 اتكلم 4 ثواني: سامعني افتح يوتيوب", card) { googleTest() },
+            wrap().apply { topMargin = dp(8) })
+
+        // 4) الميكروفون المشترك
+        root.addView(section("٤) هل نقدر نسمع بالتوازي مع جوجل؟"), wrap().apply { topMargin = dp(18) })
+        root.addView(btn("🧪 اتكلم: سامعني افتح يوتيوب (جوجل ونحن مع بعض)", card) { concurrentTest() },
             wrap().apply { topMargin = dp(8) })
 
         // السجل
@@ -194,9 +224,11 @@ class VoiceLabActivity : Activity() {
     private fun refreshEnrollInfo() {
         val saved = SpeakerGate.loadProfile(this) != null
         val next = sentences[pending.size % sentences.size]
+        val hint = enrollHints[pending.size % enrollHints.size]
         enrollInfo.text =
             "اتسجل دلوقتي: ${pending.size} جملة   |   بصمة محفوظة: ${if (saved) "أيوه ✅" else "لأ"}\n" +
-                "الجملة الجاية: «$next»"
+                "الجملة الجاية: «$next»\nقولها: $hint\n" +
+                "(سجّل 6 لـ8 جمل بظروف مختلفة، وبعدها احفظ. الحفظ بيبدّل البصمة القديمة)"
     }
 
     // ---------- التسجيل من الميكروفون ----------
@@ -297,7 +329,8 @@ class VoiceLabActivity : Activity() {
         }
         if (!canRecord()) return
         val sentence = sentences[pending.size % sentences.size]
-        log("🎙 بسجّل... قول: «$sentence»")
+        val hint = enrollHints[pending.size % enrollHints.size]
+        log("🎙 بسجّل... قول: «$sentence» ($hint)")
         record(4) { pcm ->
             Thread {
                 val emb = embedFrom(pcm)
@@ -313,8 +346,8 @@ class VoiceLabActivity : Activity() {
     }
 
     private fun saveProfile() {
-        if (pending.size < 3) {
-            log("سجّل 3 جمل على الأقل الأول")
+        if (pending.size < 4) {
+            log("سجّل 4 جمل على الأقل الأول (الأفضل 6 لـ8 بظروف مختلفة)")
             return
         }
         val print = SpeakerGate.average(pending)
@@ -345,16 +378,21 @@ class VoiceLabActivity : Activity() {
             return
         }
         if (!canRecord()) return
-        log("🎙 بسمع... اتكلم دلوقتي")
+        val cond = conditions[condIdx % conditions.size]
+        condIdx++
+        log("🎙 [$cond] اتكلم دلوقتي (3 ثواني)... الجاية: [${conditions[condIdx % conditions.size]}]")
         record(3) { pcm ->
             Thread {
                 val emb = embedFrom(pcm)
                 val score = emb?.let { SpeakerGate.score(this, it) }
                 main.post {
+                    if (score == null && emb != null) {
+                        log("⚠ البصمة المحفوظة من نموذج قديم. اضغط «امسح البصمة» وسجّل من جديد.")
+                    }
                     if (score != null) {
                         val thr = SpeakerGate.threshold(this)
                         val verdict = if (score >= thr) "✅ صوتك" else "⛔ مش صوتك"
-                        log("الدرجة ${"%.2f".format(score)} (الحد ${"%.2f".format(thr)}) → $verdict")
+                        log("[$cond] الدرجة ${"%.2f".format(score)} (الحد ${"%.2f".format(thr)}) → $verdict")
                     }
                 }
             }.start()
@@ -462,6 +500,86 @@ class VoiceLabActivity : Activity() {
                 closeAll()
             }
         }, 20000)
+    }
+
+    /**
+     * جوجل بيسمع بالميكروفون زي العادي، واحنا بنسجّل معاه في نفس اللحظة.
+     * لو تسجيلنا طلع فيه صوت، نقدر نتحقق من البصمة بالتوازي من غير ما نغيّر طريقة نوفا.
+     */
+    private fun concurrentTest() {
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            log("❌ خدمة التعرف على الكلام مش متاحة")
+            return
+        }
+        if (modelError != null) {
+            log("❌ $modelError")
+            return
+        }
+        if (!canRecord()) return
+        log("🎙 قول دلوقتي: سامعني افتح يوتيوب (5 ثواني)")
+        val sr = SpeechRecognizer.createSpeechRecognizer(this)
+        var done = false
+        fun closeSr() {
+            if (done) return
+            done = true
+            try {
+                sr.destroy()
+            } catch (e: Throwable) {
+                // نكمل
+            }
+        }
+        sr.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+            override fun onError(error: Int) {
+                log("جوجل: خطأ رقم $error")
+                closeSr()
+            }
+            override fun onResults(results: Bundle?) {
+                val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                log("جوجل سمع: «${list?.firstOrNull() ?: "(مفيش نص)"}»")
+                closeSr()
+            }
+        })
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-EG")
+        }
+        try {
+            sr.startListening(intent)
+        } catch (e: Throwable) {
+            log("❌ مقدرتش أبدأ: ${e.message}")
+            closeSr()
+            return
+        }
+        main.postDelayed({
+            record(5) { pcm ->
+                if (pcm == null) {
+                    log("❌ تسجيلنا فشل (الميكروفون اتقفل علينا)")
+                } else {
+                    val f = toFloat(pcm)
+                    val level = rms(f)
+                    var peak = 0f
+                    for (x in f) if (Math.abs(x) > peak) peak = Math.abs(x)
+                    val verdict = if (peak < 0.01f) "⛔ صامت: الميكروفون مش بيدّينا صوت لما جوجل بيسمع"
+                    else "✅ وصلنا صوت بالتوازي"
+                    log("مستوى تسجيلنا: ${"%.4f".format(level)} / أعلى قمة ${"%.3f".format(peak)} → $verdict")
+                    if (peak >= 0.01f && SpeakerGate.loadProfile(this) != null) {
+                        Thread {
+                            val emb = SpeakerGate.embed(f)
+                            val score = emb?.let { SpeakerGate.score(this, it) }
+                            if (score != null) main.post { log("درجة البصمة للتسجيل ده: ${"%.2f".format(score)}") }
+                        }.start()
+                    }
+                }
+                closeSr()
+            }
+        }, 400)
     }
 
     private fun copyLog() {
