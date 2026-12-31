@@ -39,8 +39,14 @@ jobs:
       - name: Download speaker model
         run: |
           mkdir -p app/src/main/assets
-          curl -L --fail --retry 3 -o app/src/main/assets/speaker_model.onnx \
-            https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_titanet_small.onnx
+          BASE=https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models
+          for M in wespeaker_en_voxceleb_resnet34_LM.onnx nemo_en_titanet_small.onnx; do
+            if curl -L --fail --retry 3 -o app/src/main/assets/speaker_model.onnx "$BASE/$M"; then
+              echo "speaker model: $M"
+              break
+            fi
+          done
+          test -s app/src/main/assets/speaker_model.onnx
           ls -la app/src/main/assets
 
       - name: Build debug APK
