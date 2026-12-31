@@ -1,0 +1,36 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+android {
+    namespace 'com.nova.assistant'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.nova.assistant'
+        minSdk 26
+        targetSdk 35
+        versionCode 3
+        versionName '0.3.0'
+
+        // موبايلات اليومين دول كلها arm64، وده بيصغّر حجم التطبيق
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+}
+
+// sherpa-onnx: مكتبة البصمة الصوتية (بتشتغل على الموبايل من غير نت)
+dependencies {
+    implementation 'com.k2fsa.sherpa.onnx:sherpa-onnx-android:1.12.+'
+}
