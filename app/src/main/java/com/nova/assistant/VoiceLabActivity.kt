@@ -176,6 +176,11 @@ class VoiceLabActivity : Activity() {
         root.addView(btn("🧪 4ب: إحنا الأول ثم جوجل", card) { concurrentTest(true) },
             wrap().apply { topMargin = dp(8) })
 
+        // 5) فهم الكلام جوه التطبيق
+        root.addView(section("٥) فهم الكلام جوه التطبيق (من غير جوجل)"), wrap().apply { topMargin = dp(18) })
+        root.addView(btn("🧪 قول أمر (4 ثواني) وشوف نوفا فهمت إيه وبسرعة قد إيه", card) { whisperTest() },
+            wrap().apply { topMargin = dp(8) })
+
         // السجل
         root.addView(section("النتايج"), wrap().apply { topMargin = dp(18) })
         logView = TextView(this).apply {
@@ -590,6 +595,48 @@ class VoiceLabActivity : Activity() {
         } else {
             startGoogle.run()
             main.postDelayed(startOurs, 400)
+        }
+    }
+
+    private var whisperTry = 0
+    private val whisperPhrases = listOf(
+        "سامعني افتح يوتيوب",
+        "سامعني اقفل الشاشة",
+        "سامعني قدم الفيديو شوية",
+        "سامعني انزل شوية",
+        "سامعني دور على أسعار الدهب",
+        "سامعني ارجع للرئيسية"
+    )
+
+    /** بيسجّل أمر، وبيفهمه بنموذج جوه التطبيق، وبيقيس الوقت. */
+    private fun whisperTest() {
+        if (!canRecord()) return
+        val phrase = whisperPhrases[whisperTry % whisperPhrases.size]
+        whisperTry++
+        log("🎙 قول: «$phrase» (4 ثواني)")
+        record(4) { pcm ->
+            if (pcm == null) {
+                log("❌ التسجيل فشل")
+                return@record
+            }
+            log("⏳ بفهم الكلام...")
+            Thread {
+                val f = toFloat(pcm)
+                val loadStart = System.currentTimeMillis()
+                val err = OfflineAsr.init(this)
+                val loadSec = (System.currentTimeMillis() - loadStart) / 1000.0
+                if (err != null) {
+                    main.post { log("❌ $err") }
+                    return@Thread
+                }
+                val t0 = System.currentTimeMillis()
+                val text = OfflineAsr.transcribe(f)
+                val sec = (System.currentTimeMillis() - t0) / 1000.0
+                main.post {
+                    log("نوفا فهمت: «${text ?: "(فشل)"}»")
+                    log("المطلوب كان: «$phrase» | الفهم أخد ${"%.1f".format(sec)} ثانية (تحميل النموذج ${"%.1f".format(loadSec)} ثانية)")
+                }
+            }.start()
         }
     }
 
